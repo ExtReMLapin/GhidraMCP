@@ -12,7 +12,7 @@ from typing import Any, Literal
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 from ghidra_mcp.backend import BackendError, GhidraBackend
 
@@ -81,10 +81,25 @@ LARGE_OUTPUT_TOOLS = {
     "list_data_types",
     "get_data_type",
     "search_bytes",
+    "emulate_function",
     "get_call_graph",
     "list_symbols",
 }
 MAX_RESULT_SIZE_CHARS = 200_000
+
+# Limits of emulate_function, checked here for a fast error and again by the backend.
+EMU_MAX_STEPS = 5_000_000
+EMU_MIN_STACK = 0x100
+EMU_MAX_STACK = 1 << 20
+EMU_MAX_MEMORY_BUFFERS = 64
+EMU_MAX_MEMORY_INPUT = 1 << 20
+EMU_MAX_READ_RANGES = 16
+EMU_MAX_READ = 0x10000
+EMU_MAX_READ_TOTAL = 0x20000
+EMU_MAX_REGISTERS = 64
+EMU_MAX_READ_REGISTERS = 128
+EMU_MAX_STOP_ADDRESSES = 16
+EMU_MAX_TIMEOUT = 60
 
 
 def _title(name: str) -> str:
@@ -121,6 +136,20 @@ Result = dict[str, Any]
 OnConflict = Literal["error", "replace", "keep"]
 DisassemblyMode = Literal["thumb", "arm", "auto"]
 CommentKind = Literal["pre", "post", "eol", "plate", "repeatable"]
+
+
+class EmulationBuffer(BaseModel):
+    """Bytes to place in the emulated memory before running."""
+
+    address: str = Field(description='Address, e.g. "0x20000000".')
+    bytes: str = Field(description='Hex bytes, e.g. "de ad be ef" (at most 1 MiB in all buffers).')
+
+
+class EmulationRange(BaseModel):
+    """A range of emulated memory to return after the run."""
+
+    address: str = Field(description='Address, e.g. "0x20000000".')
+    length: int = Field(description="Number of bytes, 1 to 65536 (131072 in all ranges).")
 
 
 class StructField(BaseModel):
@@ -459,6 +488,127 @@ def create_server(
         _check_hex(pattern, "pattern", wildcards=True)
         return get("search_bytes", pattern=pattern, start=start, end=end, offset=offset,
                    limit=limit)
+
+    # ---- Emulation -------------------------------------------------------------------------
+
+    @read_tool
+    def emulate_function(
+        address: str,
+        registers: dict[str, str | StrictInt] | None = None,
+        memory: list[EmulationBuffer] | None = None,
+        mode: DisassemblyMode = "auto",
+        stack_size: int = 0x10000,
+        max_steps: int = 100_000,
+        stop_at: list[str] | None = None,
+        end: str | None = None,
+        read_registers: list[str] | None = None,
+        read_memory: list[EmulationRange] | None = None,
+        trace: bool = False,
+        skip_calls: bool = False,
+        call_return_value: str | StrictInt | None = None,
+        timeout_seconds: int = 30,
+    ) -> Result:
+        """Emulate code starting at `address` with Ghidra's p-code emulator, to decrypt a string
+        table, compute a checksum or a key derivation without the hardware. Nothing runs natively
+        and the program is NOT modified: the emulator works on its own copy of the memory, loaded
+        lazily from the program's initialized blocks. Every call starts from a fresh state.
+        Setup: `registers` maps register names (case-insensitive, as Ghidra names them: RDI on
+        x86-64, r0 on ARM) to a decimal or 0x-hex value (arguments: RDI/RSI/RDX/RCX/R8/R9 for
+        System V, RCX/RDX/R8/R9 for Windows, r0-r3 on ARM; the program counter is `address`);
+        `memory` places hex bytes at addresses (an encrypted buffer, a key) and shadows the
+        program's bytes there; a zero-filled stack of `stack_size` bytes (256 to 1048576) is put
+        at a free address, with a sentinel return address (on the stack, or in the link register
+        LR/ra) so that the end of the function is detected. On ARM, `mode` thumb/arm/auto works as
+        in disassemble_at (an address with bit 0 set is Thumb); ignored elsewhere. Execution stops
+        at the first of (stop_reason): returned (the function returned), stop_at (the pc reached
+        one of `stop_at` or `end`, before running it), max_steps (1 to 5000000, default 100000
+        instructions), timeout (`timeout_seconds`, 1 to 60, default 30), external_call (a call or
+        jump to an import or a thunk to one: not emulated; `external_function` names it and
+        stop_address is the instruction), unmapped_read / unmapped_write (memory outside the
+        program, buffers and stack: stop_address), mmio_read / mmio_write (volatile blocks,
+        peripherals are not emulated), unmapped_pc (the pc is not in executable memory),
+        invalid_instruction, interrupt (syscall, svc, int), unimplemented, memory_error,
+        emulation_error (see `detail`). With skip_calls, a call to an external function is not
+        stopped on but skipped: the return register gets `call_return_value` (default 0) and the
+        run continues after the call (listed in skipped_calls; calls through a computed address
+        that Ghidra could not resolve still stop). Returns stop_reason, steps (instructions
+        run), final_pc, returned, registers (`read_registers`, else the pc, stack pointer, link,
+        argument, return and callee-saved registers) as padded hex, memory (one entry per
+        `read_memory` range, at most 16 of 65536 bytes: bytes as hex, ascii, error if unmapped),
+        and with trace=true the instruction addresses run (at most 10000, `trace_truncated`).
+        Requests are served one at a time: a long emulation delays other tool calls. Verified on
+        x86-64 and ARM/Thumb; other processors may work but are not tested."""
+        if not 1 <= max_steps <= EMU_MAX_STEPS:
+            raise ToolError(f"[INVALID_PARAMETER] max_steps must be between 1 and {EMU_MAX_STEPS}")
+        if not EMU_MIN_STACK <= stack_size <= EMU_MAX_STACK:
+            raise ToolError(
+                f"[INVALID_PARAMETER] stack_size must be between {EMU_MIN_STACK} and {EMU_MAX_STACK}"
+            )
+        if not 1 <= timeout_seconds <= EMU_MAX_TIMEOUT:
+            raise ToolError(
+                f"[INVALID_PARAMETER] timeout_seconds must be between 1 and {EMU_MAX_TIMEOUT}"
+            )
+        if registers is not None:
+            if len(registers) > EMU_MAX_REGISTERS:
+                raise ToolError(f"[INVALID_PARAMETER] registers has at most {EMU_MAX_REGISTERS} entries")
+            for name in registers:
+                if not name.strip():
+                    raise ToolError("[INVALID_PARAMETER] register names must not be empty")
+            registers = {name: str(value) for name, value in registers.items()}
+        if memory is not None:
+            if len(memory) > EMU_MAX_MEMORY_BUFFERS:
+                raise ToolError(
+                    f"[INVALID_PARAMETER] memory has at most {EMU_MAX_MEMORY_BUFFERS} buffers"
+                )
+            total = 0
+            for buffer in memory:
+                _check_hex(buffer.bytes, "memory.bytes", wildcards=False)
+                total += len("".join(buffer.bytes.split())) // 2
+            if total > EMU_MAX_MEMORY_INPUT:
+                raise ToolError(
+                    f"[INVALID_PARAMETER] memory buffers are limited to {EMU_MAX_MEMORY_INPUT} bytes"
+                )
+        if read_memory is not None:
+            if len(read_memory) > EMU_MAX_READ_RANGES:
+                raise ToolError(
+                    f"[INVALID_PARAMETER] read_memory has at most {EMU_MAX_READ_RANGES} ranges"
+                )
+            for item in read_memory:
+                if not 1 <= item.length <= EMU_MAX_READ:
+                    raise ToolError(
+                        f"[INVALID_PARAMETER] read_memory.length must be between 1 and {EMU_MAX_READ}"
+                    )
+            if sum(item.length for item in read_memory) > EMU_MAX_READ_TOTAL:
+                raise ToolError(
+                    f"[INVALID_PARAMETER] read_memory is limited to {EMU_MAX_READ_TOTAL} bytes in total"
+                )
+        if read_registers is not None and len(read_registers) > EMU_MAX_READ_REGISTERS:
+            raise ToolError(
+                f"[INVALID_PARAMETER] read_registers has at most {EMU_MAX_READ_REGISTERS} entries"
+            )
+        if stop_at is not None and len(stop_at) > EMU_MAX_STOP_ADDRESSES:
+            raise ToolError(
+                f"[INVALID_PARAMETER] stop_at has at most {EMU_MAX_STOP_ADDRESSES} addresses"
+            )
+        return post(
+            "emulate_function",
+            address=address,
+            registers=json.dumps(registers) if registers is not None else None,
+            memory=json.dumps([b.model_dump() for b in memory]) if memory is not None else None,
+            mode=mode,
+            stack_size=stack_size,
+            max_steps=max_steps,
+            stop_at=json.dumps(stop_at) if stop_at is not None else None,
+            end=end,
+            read_registers=json.dumps(read_registers) if read_registers is not None else None,
+            read_memory=(
+                json.dumps([r.model_dump() for r in read_memory]) if read_memory is not None else None
+            ),
+            trace=trace,
+            skip_calls=skip_calls,
+            call_return_value=str(call_return_value) if call_return_value is not None else None,
+            timeout_seconds=timeout_seconds,
+        )
 
     # ---- Data types (read-only part) -------------------------------------------------------
 
