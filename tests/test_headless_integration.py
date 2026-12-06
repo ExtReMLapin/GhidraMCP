@@ -140,6 +140,175 @@ def test_read_memory_reports_unmapped_and_limits(headless):
         asyncio.run(mcp.call_tool("read_memory", {"address": "0x0", "length": 5000}))
 
 
+MAGIC = {"elf": "7f 45 4c 46", "pe": "4d 5a"}
+
+
+def hex_to_int(address: str) -> int:
+    return int(address, 16)
+
+
+def test_search_bytes_finds_header_with_and_without_wildcards(headless):
+    kind, _, mcp = headless
+    magic = MAGIC[kind]
+    base = hex_to_int(call(mcp, "get_program_info")["image_base"])
+    exact = call(mcp, "search_bytes", pattern=magic.upper(), limit=2000)
+    assert not exact["truncated"]
+    assert hex_to_int(exact["items"][0]["address"]) == base
+    assert exact["items"][0]["bytes"] == magic
+    assert exact["total"] == len(exact["items"]) >= 1 and not exact["has_more"]
+
+    parts = magic.split()
+    wild = " ".join([parts[0], "??", *parts[2:]]) if len(parts) > 2 else f"{parts[0]} ??"
+    loose = call(mcp, "search_bytes", pattern=wild, limit=2000)
+    assert {m["address"] for m in exact["items"]} <= {m["address"] for m in loose["items"]}
+    assert all(m["bytes"].startswith(parts[0]) for m in loose["items"])
+    # The same pattern written as one compact group means the same thing.
+    assert call(mcp, "search_bytes", pattern=magic.replace(" ", ""), limit=2000) == exact
+
+
+def test_search_bytes_reports_containing_function_and_ranges(headless):
+    _, _, mcp = headless
+    fns = functions(mcp)
+    entry = call(mcp, "get_function_by_address", address=fns["add_numbers"])
+    code = call(mcp, "get_bytes", address=fns["add_numbers"], length=6)["bytes"]
+    pattern = " ".join(code.split()[:4])
+    hits = call(mcp, "search_bytes", pattern=pattern)["items"]
+    here = [h for h in hits if hex_to_int(h["address"]) == hex_to_int(fns["add_numbers"])]
+    assert here and here[0]["function"]["name"] == "add_numbers"
+    assert here[0]["bytes"] == pattern
+
+    start = hex_to_int(entry["body_start"])
+    end = hex_to_int(entry["body_end"])
+    inside = call(mcp, "search_bytes", pattern=pattern, start=hex(start), end=hex(end))["items"]
+    assert [h["address"] for h in inside if hex_to_int(h["address"]) == start]
+    assert all(start <= hex_to_int(h["address"]) <= end for h in inside)
+    after = call(mcp, "search_bytes", pattern=pattern, start=hex(end + 1))["items"]
+    assert all(hex_to_int(h["address"]) > end for h in after)
+    before = call(mcp, "search_bytes", pattern=pattern, end=hex(start - 1))["items"]
+    assert all(hex_to_int(h["address"]) < start for h in before)
+
+
+def test_search_bytes_pagination(headless):
+    _, _, mcp = headless
+    first = call(mcp, "search_bytes", pattern="00", limit=3)
+    assert len(first["items"]) == 3 and first["has_more"] and first["total"] > 3
+    second = call(mcp, "search_bytes", pattern="00", limit=3, offset=3)
+    assert second["offset"] == 3 and second["items"] != first["items"]
+    assert second["total"] == first["total"]
+    assert call(mcp, "search_bytes", pattern="de ad be ef 12 34 56 78 9a")["total"] == 0
+
+
+def test_search_bytes_stops_at_the_match_limit(headless):
+    kind, _, mcp = headless
+    result = call(mcp, "search_bytes", pattern="00", limit=1)
+    assert 1 < result["total"] <= 10000 and result["has_more"]
+    if kind == "pe":  # zero padding in the PE sections exceeds the limit
+        assert result["truncated"] and result["total"] == 10000
+    else:
+        assert not result["truncated"]
+    assert call(mcp, "search_bytes", pattern="de ad be ef")["truncated"] is False
+
+
+def test_search_bytes_rejects_invalid_patterns(headless):
+    kind, _, mcp = headless
+    for pattern in ("", "   ", "4", "7f 4", "zz", "7f ?", "?? ?? ??", "??", "7f 45 xx"):
+        tool_error(mcp, "search_bytes", "INVALID_PARAMETER", pattern=pattern)
+    magic = MAGIC[kind]
+    longest = call(mcp, "search_bytes",
+                   pattern=" ".join([magic, *["??"] * (256 - len(magic.split()))]))
+    assert longest["limit"] == 100
+    tool_error(mcp, "search_bytes", "INVALID_PARAMETER", pattern=" ".join(["00"] * 257))
+    tool_error(mcp, "search_bytes", "INVALID_PARAMETER", pattern="00", start="0x2000", end="0x1000")
+    tool_error(mcp, "search_bytes", "BAD_ADDRESS", pattern="00", start="not-an-address")
+
+
+def test_get_bytes_matches_read_memory(headless):
+    _, _, mcp = headless
+    secret = call(mcp, "list_strings", filter="fixture-secret")["items"][0]["address"]
+    got = call(mcp, "get_bytes", address=secret, length=9)
+    assert got["bytes"] == "47 68 69 64 72 61 4d 43 50"  # "GhidraMCP"
+    assert got["length"] == 9 and got["gaps"] == []
+    assert got["bytes"] == call(mcp, "read_memory", address=secret, length=9)["hex"]
+    assert call(mcp, "get_bytes", address=secret)["length"] == 64
+
+    nothing = call(mcp, "get_bytes", address="0x0", length=4)
+    assert nothing["bytes"] == "?? ?? ?? ??" and nothing["gaps"][0]["reason"] == "unmapped"
+    tool_error(mcp, "get_bytes", "INVALID_PARAMETER", address="0x0", length=4097)
+    tool_error(mcp, "get_bytes", "INVALID_PARAMETER", address="0x0", length=0)
+    tool_error(mcp, "get_bytes", "BAD_ADDRESS", address="not-an-address")
+
+
+def test_write_bytes_patches_data_and_restores(headless):
+    _, _, mcp = headless
+    secret = call(mcp, "list_strings", filter="fixture-secret")["items"][0]["address"]
+    original = call(mcp, "get_bytes", address=secret, length=4)["bytes"]
+    assert original == "47 68 69 64"
+    try:
+        written = call(mcp, "write_bytes", address=secret, bytes="41 42 43 44", expected=original)
+        assert written["old_bytes"] == original and written["new_bytes"] == "41 42 43 44"
+        assert written["length"] == 4 and written["instructions_cleared"] == 0
+        assert call(mcp, "get_bytes", address=secret, length=4)["bytes"] == "41 42 43 44"
+        assert call(mcp, "read_memory", address=secret, length=4)["ascii"] == "ABCD"
+        found = call(mcp, "search_bytes", pattern="41 42 43 44 72 61 4d 43 50")["items"]
+        assert [m["address"] for m in found] == [written["address"]]
+
+        # A wrong `expected` is refused and leaves the bytes alone.
+        tool_error(mcp, "write_bytes", "CONFLICT", address=secret, bytes="5a 5a 5a 5a",
+                   expected=original)
+        assert call(mcp, "get_bytes", address=secret, length=4)["bytes"] == "41 42 43 44"
+    finally:
+        call(mcp, "write_bytes", address=secret, bytes=original)
+    assert call(mcp, "get_bytes", address=secret, length=9)["bytes"] == "47 68 69 64 72 61 4d 43 50"
+
+
+def test_write_bytes_patches_code_and_redisassembles(headless):
+    _, _, mcp = headless
+    entry = functions(mcp)["add_numbers"]
+    before = call(mcp, "disassemble_function", address=entry)["items"]
+    first = before[0]
+    size = len(first["bytes"]) // 2
+    original = call(mcp, "get_bytes", address=entry, length=size)["bytes"]
+    assert original.replace(" ", "") == first["bytes"]
+    nops = " ".join(["90"] * size)
+    try:
+        written = call(mcp, "write_bytes", address=entry, bytes=nops, expected=original)
+        assert written["instructions_cleared"] == 1 and written["redisassembled"] is True
+        patched = call(mcp, "disassemble_function", address=entry)["items"]
+        assert [line["bytes"] for line in patched[:size]] == ["90"] * size
+        assert all(line["instruction"] == "NOP" for line in patched[:size])
+        assert patched[-1]["instruction"] == before[-1]["instruction"]
+    finally:
+        call(mcp, "write_bytes", address=entry, bytes=original)
+    after = call(mcp, "disassemble_function", address=entry)["items"]
+    assert [(l["address"], l["bytes"], l["instruction"]) for l in after] == \
+        [(l["address"], l["bytes"], l["instruction"]) for l in before]
+
+
+def test_write_bytes_refuses_bad_targets(headless):
+    _, _, mcp = headless
+    secret = call(mcp, "list_strings", filter="fixture-secret")["items"][0]["address"]
+    guard = call(mcp, "get_bytes", address=secret, length=4)["bytes"]
+    tool_error(mcp, "write_bytes", "INVALID_PARAMETER", address="0x0", bytes="90")
+    tool_error(mcp, "write_bytes", "BAD_ADDRESS", address="not-an-address", bytes="90")
+    tool_error(mcp, "write_bytes", "INVALID_PARAMETER", address=secret, bytes=" ".join(["90"] * 1025))
+    tool_error(mcp, "write_bytes", "INVALID_PARAMETER", address=secret, bytes="90 91", expected="47")
+    tool_error(mcp, "write_bytes", "INVALID_PARAMETER", address=secret, bytes="90 ??")
+    tool_error(mcp, "write_bytes", "INVALID_PARAMETER", address=secret, bytes="")
+    tool_error(mcp, "write_bytes", "INVALID_PARAMETER", address=secret, bytes="9")
+
+    segments = call(mcp, "list_segments", limit=2000)["items"]
+    for seg in segments:
+        if not seg["initialized"]:
+            tool_error(mcp, "write_bytes", "INVALID_PARAMETER", address=seg["start"], bytes="90")
+    # A write that starts inside a block but would run past its end is refused whole.
+    block = next(s for s in segments if s["initialized"] and s["size"] >= 4)
+    tail = hex(hex_to_int(block["end"]) - 1)
+    saved = call(mcp, "get_bytes", address=tail, length=1)["bytes"]
+    tool_error(mcp, "write_bytes", "INVALID_PARAMETER", address=tail, bytes="90 90 90 90")
+    assert call(mcp, "get_bytes", address=tail, length=1)["bytes"] == saved
+    assert call(mcp, "get_bytes", address=secret, length=4)["bytes"] == guard
+
+
 def test_errors_are_tool_errors(headless):
     _, _, mcp = headless
     with pytest.raises(ToolError, match="BAD_ADDRESS"):

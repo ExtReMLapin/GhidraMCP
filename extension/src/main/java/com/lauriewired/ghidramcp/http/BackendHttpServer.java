@@ -124,11 +124,14 @@ public final class BackendHttpServer {
 		get("/function_xrefs", (q, p) -> service.getFunctionXrefs(p, q.optional("name"), q.optional("address"), q.offset(), q.limit(100)));
 		get("/function_calls", (q, p) -> service.getFunctionCalls(p, q.required("address"), q.optional("direction"), q.offset(), q.limit(100)));
 		get("/read_memory", (q, p) -> service.readMemory(p, q.required("address"), q.intParam("length", 64)));
+		get("/get_bytes", (q, p) -> service.getBytes(p, q.required("address"), q.intParam("length", 64)));
+		get("/search_bytes", (q, p) -> service.searchBytes(p, q.present("pattern"), q.optional("start"), q.optional("end"), q.offset(), q.limit(100)));
 
 		post("/rename_function", (q, p) -> service.renameFunctionByName(p, q.required("old_name"), q.required("new_name")));
 		post("/rename_function_by_address", (q, p) -> service.renameFunctionByAddress(p, q.required("function_address"), q.required("new_name")));
 		post("/rename_data", (q, p) -> service.renameData(p, q.required("address"), q.required("new_name")));
 		post("/rename_variable", (q, p) -> service.renameVariable(p, q.optional("function_name"), q.optional("function_address"), q.required("old_name"), q.required("new_name"), monitor));
+		post("/write_bytes", (q, p) -> service.writeBytes(p, q.required("address"), q.present("bytes"), q.optional("expected")));
 		post("/set_decompiler_comment", (q, p) -> service.setComment(p, q.required("address"), q.present("comment"), CommentType.PRE));
 		post("/set_disassembly_comment", (q, p) -> service.setComment(p, q.required("address"), q.present("comment"), CommentType.EOL));
 		post("/set_function_prototype", (q, p) -> service.setFunctionPrototype(p, q.required("function_address"), q.required("prototype"), provider.getDataTypeService(), monitor));

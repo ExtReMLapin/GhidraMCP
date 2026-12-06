@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any, Literal
@@ -54,6 +55,20 @@ class StructField(BaseModel):
     bit_offset: int | None = Field(
         None, description="Bit offset within the storage unit at `offset` (non-packed structs)."
     )
+
+
+_HEX_TOKEN = re.compile(r"(?:[0-9a-fA-F]{2}|\?\?)+")
+
+
+def _check_hex(value: str, name: str, wildcards: bool) -> None:
+    """Rejects obviously malformed hex early; length and content rules are the backend's."""
+    tokens = value.split()
+    if not tokens:
+        raise ToolError(f"[INVALID_PARAMETER] {name} is empty")
+    for token in tokens:
+        if not _HEX_TOKEN.fullmatch(token) or (not wildcards and "?" in token):
+            allowed = "hex bytes such as 48 8b, or ?? for any byte" if wildcards else "hex bytes such as 48 8b"
+            raise ToolError(f"[INVALID_PARAMETER] {name} must be {allowed} (got '{token}')")
 
 
 def _fields_json(fields: list[StructField] | None) -> str | None:
@@ -269,6 +284,31 @@ def create_server(
         bytes are shown as '??' and listed in `gaps`."""
         return get("read_memory", address=address, length=length)
 
+    @mcp.tool()
+    def get_bytes(address: str, length: int = 64) -> Result:
+        """Read up to 4096 bytes of program memory as compact hex ("48 8b 05 ..."), without the
+        ASCII column of read_memory. Unmapped or uninitialized bytes are shown as '??' and listed
+        in `gaps`. The result's `bytes` can be passed as `expected` to write_bytes."""
+        return get("get_bytes", address=address, length=length)
+
+    @mcp.tool()
+    def search_bytes(
+        pattern: str,
+        start: str | None = None,
+        end: str | None = None,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> Result:
+        """Search initialized program memory for a byte pattern, e.g. "48 8B ?? 10" where each
+        byte is two hex digits and ?? matches any byte (1 to 256 bytes, at least one exact byte).
+        Optional start/end (inclusive hex addresses) restrict the range. Returns matching
+        addresses with the bytes found there and the containing function, if any. Paginated with
+        offset/limit; the search walks at most 10000 matches and sets `truncated` when it stops
+        there (then `total` is only a lower bound: narrow the range with start/end)."""
+        _check_hex(pattern, "pattern", wildcards=True)
+        return get("search_bytes", pattern=pattern, start=start, end=end, offset=offset,
+                   limit=limit)
+
     # ---- Data types (read-only part) -------------------------------------------------------
 
     @mcp.tool()
@@ -367,6 +407,23 @@ def create_server(
         """Set the end-of-line comment at an address (shown in the disassembly). An empty comment
         clears it."""
         return post("set_disassembly_comment", address=address, comment=comment)
+
+    @mcp.tool()
+    def write_bytes(address: str, bytes: str, expected: str | None = None) -> Result:
+        """Patch program memory: write hex bytes such as "90 90 c3" (1 to 1024 bytes, no ??) at an
+        address of the Ghidra database; nothing is changed in a running process. Only initialized,
+        non-overlay blocks are writable and the write cannot run past the end of its block. With
+        `expected` (hex, same length), the write only happens if the current bytes match it,
+        otherwise the call fails with CONFLICT and writes nothing. Returns old_bytes and
+        new_bytes; to undo, call write_bytes with bytes=old_bytes and expected=new_bytes.
+        Instructions overlapping the patch are cleared and re-disassembled from their former start
+        addresses (`instructions_cleared`, `redisassembled`); if redisassembled is false, or the
+        new bytes should form code where there was none, disassemble that area again yourself.
+        Defined data, labels, comments and function bodies are not modified."""
+        _check_hex(bytes, "bytes", wildcards=False)
+        if expected:
+            _check_hex(expected, "expected", wildcards=False)
+        return post("write_bytes", address=address, bytes=bytes, expected=expected)
 
     @mcp.tool()
     def create_function(

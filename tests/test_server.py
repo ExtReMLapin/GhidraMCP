@@ -67,6 +67,7 @@ WRITE_CALLS = [
     ("rename_variable", {"old_name": "a", "new_name": "b", "function_name": "main"}),
     ("set_function_prototype", {"function_address": "00401000", "prototype": "int main(void)"}),
     ("set_local_variable_type", {"function_address": "00401000", "variable_name": "a", "new_type": "int"}),
+    ("write_bytes", {"address": "00401000", "bytes": "90 90 c3"}),
     ("set_decompiler_comment", {"address": "00401000", "comment": "test"}),
     ("set_disassembly_comment", {"address": "00401000", "comment": "test"}),
 ]
@@ -106,6 +107,91 @@ def test_modification_policy_is_enforced_before_backend(fake_backend, read_only,
     else:
         assert call(mcp, tool, **args) == {"changed": True}
         assert fake_backend.requests == [("POST", "/" + tool, args)]
+
+
+BYTES_READ_TOOLS = {"search_bytes", "get_bytes"}
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_bytes_tools_visibility(read_only):
+    names = tool_names(create_server(GhidraBackend("http://127.0.0.1:1/"), read_only=read_only))
+    assert BYTES_READ_TOOLS <= names
+    assert ("write_bytes" in names) is (not read_only)
+
+
+def test_search_bytes_forwards_parameters(fake_backend):
+    page = {"items": [{"address": "00401000", "bytes": "48 8b 05 10", "function": None}],
+            "offset": 0, "limit": 5, "total": 1, "has_more": False, "truncated": False}
+    fake_backend.ok("/search_bytes", page)
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    assert call(mcp, "search_bytes", pattern="48 8B ?? 10", start="0x401000", end="0x402000",
+                offset=2, limit=5) == page
+    assert fake_backend.requests == [("GET", "/search_bytes", {
+        "pattern": "48 8B ?? 10", "start": "0x401000", "end": "0x402000", "offset": "2",
+        "limit": "5"})]
+
+
+def test_search_bytes_defaults_leave_range_open(fake_backend):
+    fake_backend.ok("/search_bytes", {"items": []})
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    call(mcp, "search_bytes", pattern="4d 5a")
+    assert fake_backend.requests[-1][2] == {"pattern": "4d 5a", "offset": "0", "limit": "100"}
+
+
+@pytest.mark.parametrize("pattern", ["", "   ", "4", "48 8", "zz", "48 ?", "0x48", "48,8b"])
+def test_search_bytes_rejects_malformed_pattern_before_backend(fake_backend, pattern):
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    with pytest.raises(ToolError, match="INVALID_PARAMETER"):
+        asyncio.run(mcp.call_tool("search_bytes", {"pattern": pattern}))
+    assert fake_backend.requests == []
+
+
+def test_search_bytes_leaves_length_rules_to_the_backend(fake_backend):
+    fake_backend.fail("/search_bytes", 400, "INVALID_PARAMETER", "pattern is made only of wildcards")
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    with pytest.raises(ToolError, match="wildcards"):
+        asyncio.run(mcp.call_tool("search_bytes", {"pattern": "?? ?? ??"}))
+    assert len(fake_backend.requests) == 1
+
+
+def test_get_bytes_forwards_parameters_and_defaults(fake_backend):
+    result = {"address": "00401000", "length": 3, "bytes": "48 8b 05", "gaps": []}
+    fake_backend.ok("/get_bytes", result)
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    assert call(mcp, "get_bytes", address="0x401000", length=3) == result
+    call(mcp, "get_bytes", address="0x401000")
+    assert fake_backend.requests == [
+        ("GET", "/get_bytes", {"address": "0x401000", "length": "3"}),
+        ("GET", "/get_bytes", {"address": "0x401000", "length": "64"}),
+    ]
+
+
+def test_write_bytes_forwards_expected(fake_backend):
+    result = {"address": "00401000", "length": 2, "old_bytes": "55 48", "new_bytes": "90 90",
+              "instructions_cleared": 1, "redisassembled": True}
+    fake_backend.ok("/write_bytes", result)
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    assert call(mcp, "write_bytes", address="0x401000", bytes="90 90", expected="55 48") == result
+    assert fake_backend.requests == [("POST", "/write_bytes", {
+        "address": "0x401000", "bytes": "90 90", "expected": "55 48"})]
+
+
+@pytest.mark.parametrize("args", [
+    {"bytes": ""}, {"bytes": "9"}, {"bytes": "90 ??"}, {"bytes": "xx"},
+    {"bytes": "90", "expected": "9"}, {"bytes": "90", "expected": "??"},
+])
+def test_write_bytes_rejects_malformed_hex_before_backend(fake_backend, args):
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    with pytest.raises(ToolError, match="INVALID_PARAMETER"):
+        asyncio.run(mcp.call_tool("write_bytes", {"address": "0x401000", **args}))
+    assert fake_backend.requests == []
+
+
+def test_write_bytes_conflict_is_a_tool_error(fake_backend):
+    fake_backend.fail("/write_bytes", 409, "CONFLICT", "Current bytes differ")
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    with pytest.raises(ToolError, match="CONFLICT"):
+        asyncio.run(mcp.call_tool("write_bytes", {"address": "0x1", "bytes": "90", "expected": "00"}))
 
 
 def test_read_only_keeps_decompiled_content_unchanged(fake_backend):

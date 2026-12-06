@@ -82,6 +82,26 @@ public final class Model {
 			List<MemoryGap> gaps) {
 	}
 
+	/** One match of a byte pattern: where, the bytes actually found there, and the function. */
+	public record ByteMatch(String address, String bytes, FunctionRef function) {
+	}
+
+	/**
+	 * A page of byte-pattern matches. {@code total} counts the matches found, at most the search
+	 * limit; {@code truncated} is true when the search stopped at that limit, so more matches may
+	 * exist beyond {@code total}.
+	 */
+	public record ByteMatches(List<ByteMatch> items, int offset, int limit, int total,
+			boolean hasMore, boolean truncated) {
+	}
+
+	public record BytesRead(String address, int length, String bytes, List<MemoryGap> gaps) {
+	}
+
+	public record BytesWritten(String address, int length, String oldBytes, String newBytes,
+			int instructionsCleared, boolean redisassembled) {
+	}
+
 	public record Renamed(String address, String oldName, String newName) {
 	}
 

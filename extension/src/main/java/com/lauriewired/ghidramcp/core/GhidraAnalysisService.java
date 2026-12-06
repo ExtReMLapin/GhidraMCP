@@ -1,6 +1,7 @@
 package com.lauriewired.ghidramcp.core;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -22,6 +23,7 @@ import ghidra.app.util.parser.FunctionSignatureParser;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressIterator;
 import ghidra.program.model.address.AddressOverflowException;
+import ghidra.program.model.address.AddressRange;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.DataTypeConflictHandler;
@@ -53,6 +55,10 @@ public class GhidraAnalysisService {
 	public static final int MAX_DECOMPILE_CHARS = 200_000;
 	public static final int MAX_READ_LENGTH = 4096;
 	private static final int MAX_ENTRY_POINTS = 32;
+	public static final int MAX_PATTERN_BYTES = 256;
+	public static final int MAX_WRITE_BYTES = 1024;
+	/** Hard limit on the matches a single search_bytes call walks through. */
+	public static final int MAX_SEARCH_MATCHES = 10_000;
 	public static final int MAX_DISASSEMBLY_RANGE = 65_536;
 	private static final int UNDEFINED_BYTES_PER_LINE = 16;
 
@@ -584,6 +590,88 @@ public class GhidraAnalysisService {
 		return new MemoryRead(str(start), read, hex.toString(), ascii.toString(), gaps);
 	}
 
+	/** Like {@link #readMemory}, without the ASCII column: compact "48 8b 05" hex. */
+	public BytesRead getBytes(Program program, String address, int length) {
+		MemoryRead read = readMemory(program, address, length);
+		return new BytesRead(read.address(), read.length(), read.hex(), read.gaps());
+	}
+
+	/**
+	 * Finds every occurrence of a byte pattern ("48 8B ?? 10", {@code ??} matching any byte) in
+	 * the initialized memory between start and end (both optional, inclusive). At most
+	 * {@link #MAX_SEARCH_MATCHES} matches are walked; the result says if it stopped there.
+	 */
+	public ByteMatches searchBytes(Program program, String pattern, String start, String end,
+			int offset, int limit) {
+		HexBytes parsed = HexBytes.parse(pattern, "pattern", true);
+		if (parsed.length() > MAX_PATTERN_BYTES) {
+			throw McpException.invalidParameter("pattern is " + parsed.length() +
+				" bytes long; the maximum is " + MAX_PATTERN_BYTES);
+		}
+		if (parsed.allWildcards()) {
+			throw McpException.invalidParameter(
+				"pattern must contain at least one exact byte (it is made only of ?? wildcards)");
+		}
+		Memory memory = program.getMemory();
+		AddressSet scope = new AddressSet(memory.getAllInitializedAddressSet());
+		boolean hasStart = start != null && !start.isBlank();
+		boolean hasEnd = end != null && !end.isBlank();
+		if (hasStart || hasEnd) {
+			Address from = hasStart ? parseAddress(program, start) : null;
+			Address to = hasEnd ? parseAddress(program, end) : null;
+			if (from == null) {
+				from = to.getAddressSpace().getMinAddress();
+			}
+			if (to == null) {
+				to = from.getAddressSpace().getMaxAddress();
+			}
+			if (!from.getAddressSpace().equals(to.getAddressSpace())) {
+				throw McpException.invalidParameter(
+					"start and end must be in the same address space");
+			}
+			if (from.compareTo(to) > 0) {
+				throw McpException.invalidParameter(
+					"start (" + from + ") is after end (" + to + ")");
+			}
+			scope = scope.intersect(new AddressSet(from, to));
+		}
+
+		FunctionManager fm = program.getFunctionManager();
+		Page.Builder<ByteMatch> page = new Page.Builder<>(offset, limit);
+		int found = 0;
+		boolean truncated = false;
+		search:
+		for (AddressRange range : scope.getAddressRanges()) {
+			Address cursor = range.getMinAddress();
+			while (true) {
+				Address hit = memory.findBytes(cursor, range.getMaxAddress(), parsed.values(),
+					parsed.masks(), true, TaskMonitor.DUMMY);
+				if (hit == null) {
+					break;
+				}
+				if (found >= MAX_SEARCH_MATCHES) {
+					truncated = true;
+					break search;
+				}
+				found++;
+				page.offer(() -> new ByteMatch(str(hit), bytesAt(memory, hit, parsed.length()),
+					refOrNull(fm.getFunctionContaining(hit))));
+				try {
+					cursor = hit.addNoWrap(1);
+				}
+				catch (AddressOverflowException e) {
+					break;
+				}
+				if (cursor.compareTo(range.getMaxAddress()) > 0) {
+					break;
+				}
+			}
+		}
+		Page<ByteMatch> built = page.build();
+		return new ByteMatches(built.items(), built.offset(), built.limit(), built.total(),
+			built.hasMore(), truncated);
+	}
+
 	// ------------------------------------------------------------------------------------------
 	// Modifications
 	// ------------------------------------------------------------------------------------------
@@ -720,6 +808,103 @@ public class GhidraAnalysisService {
 				throw McpException.failed("Could not apply prototype: " + cmd.getStatusMsg());
 			}
 			return new PrototypeSet(ref(f), f.getSignature().getPrototypeString());
+		});
+	}
+
+	/**
+	 * Patches program memory (the Ghidra database, not a running process). Writes are limited to
+	 * initialized, non-overlay, non-external blocks and may not run past the end of the block.
+	 * With {@code expected}, the write only happens if the current bytes match (compare-and-swap).
+	 * Instructions overlapping the patched range are cleared and, where possible, disassembled
+	 * again from their former start addresses; defined data, symbols and functions are left alone.
+	 */
+	public BytesWritten writeBytes(Program program, String address, String bytes,
+			String expected) {
+		byte[] data = HexBytes.parse(bytes, "bytes", false).values();
+		if (data.length > MAX_WRITE_BYTES) {
+			throw McpException.invalidParameter("bytes is " + data.length +
+				" bytes long; the maximum is " + MAX_WRITE_BYTES);
+		}
+		byte[] wanted = null;
+		if (expected != null && !expected.isBlank()) {
+			wanted = HexBytes.parse(expected, "expected", false).values();
+			if (wanted.length != data.length) {
+				throw McpException.invalidParameter("expected is " + wanted.length +
+					" bytes long but bytes is " + data.length + "; they must be the same length");
+			}
+		}
+		Address start = parseAddress(program, address);
+		byte[] expectedBytes = wanted;
+		return transactions.write(program, "Write bytes", () -> {
+			Memory memory = program.getMemory();
+			MemoryBlock block = memory.getBlock(start);
+			if (block == null) {
+				throw McpException.invalidParameter("No memory is mapped at " + start);
+			}
+			if (block.isOverlay() || block.isExternalBlock()) {
+				throw McpException.invalidParameter("Block '" + block.getName() + "' at " + start +
+					" is an overlay or external block; writing to it is not allowed");
+			}
+			if (!block.isInitialized()) {
+				throw McpException.invalidParameter("Block '" + block.getName() + "' at " + start +
+					" is not initialized (it holds no bytes)");
+			}
+			Address last;
+			try {
+				last = start.addNoWrap(data.length - 1L);
+			}
+			catch (AddressOverflowException e) {
+				throw McpException.invalidParameter("Writing " + data.length + " bytes at " +
+					start + " runs past the end of the address space");
+			}
+			if (!block.contains(last)) {
+				throw McpException.invalidParameter("Writing " + data.length + " bytes at " +
+					start + " runs past the end of block '" + block.getName() + "' (ends at " +
+					block.getEnd() + ")");
+			}
+			byte[] old = new byte[data.length];
+			memory.getBytes(start, old);
+			if (expectedBytes != null && !Arrays.equals(old, expectedBytes)) {
+				throw McpException.mismatch("Current bytes at " + start + " are [" + hex(old) +
+					"], not the expected [" + hex(expectedBytes) + "]; nothing was written");
+			}
+
+			// Instruction objects keep a decoded copy of their bytes: drop the ones overlapping
+			// the patch (whole instructions, so none is left half-overwritten) and decode again.
+			Listing listing = program.getListing();
+			AddressSet stale = new AddressSet();
+			AddressSet starts = new AddressSet();
+			int cleared = 0;
+			Instruction first = listing.getInstructionContaining(start);
+			if (first != null) {
+				stale.add(first.getMinAddress(), first.getMaxAddress());
+				starts.add(first.getMinAddress());
+				cleared++;
+			}
+			InstructionIterator it = listing.getInstructions(new AddressSet(start, last), true);
+			while (it.hasNext()) {
+				Instruction ins = it.next();
+				if (first != null && ins.getMinAddress().equals(first.getMinAddress())) {
+					continue;
+				}
+				stale.add(ins.getMinAddress(), ins.getMaxAddress());
+				starts.add(ins.getMinAddress());
+				cleared++;
+			}
+			for (AddressRange range : stale) {
+				listing.clearCodeUnits(range.getMinAddress(), range.getMaxAddress(), false);
+			}
+
+			memory.setBytes(start, data);
+
+			boolean redisassembled = false;
+			if (cleared > 0) {
+				DisassembleCommand cmd = new DisassembleCommand(starts, stale, true);
+				cmd.enableCodeAnalysis(false);
+				redisassembled = cmd.applyTo(program, TaskMonitor.DUMMY);
+			}
+			return new BytesWritten(str(start), data.length, hex(old), hex(data), cleared,
+				redisassembled);
 		});
 	}
 
@@ -1062,12 +1247,95 @@ public class GhidraAnalysisService {
 		}
 	}
 
+	private static String bytesAt(Memory memory, Address addr, int length) {
+		try {
+			byte[] bytes = new byte[length];
+			memory.getBytes(addr, bytes);
+			return hex(bytes);
+		}
+		catch (MemoryAccessException e) {
+			return null;
+		}
+	}
+
+	/** Lower-case hex bytes separated by spaces: "48 8b 05". */
+	static String hex(byte[] bytes) {
+		StringBuilder sb = new StringBuilder(bytes.length * 3);
+		for (byte b : bytes) {
+			if (sb.length() > 0) {
+				sb.append(' ');
+			}
+			sb.append(String.format("%02x", b & 0xff));
+		}
+		return sb.toString();
+	}
+
 	private static String hexString(byte[] bytes) {
 		StringBuilder sb = new StringBuilder(bytes.length * 2);
 		for (byte b : bytes) {
 			sb.append(String.format("%02x", b & 0xff));
 		}
 		return sb.toString();
+	}
+
+	/**
+	 * Bytes parsed from text such as "48 8B ?? 10": whitespace-separated groups of hex digit pairs
+	 * ("488b" is the same as "48 8b"), with {@code ??} as a one-byte wildcard where allowed.
+	 * {@code masks} is null when there is no wildcard.
+	 */
+	record HexBytes(byte[] values, byte[] masks, boolean allWildcards) {
+
+		int length() {
+			return values.length;
+		}
+
+		static HexBytes parse(String text, String name, boolean allowWildcards) {
+			if (text == null) {
+				throw McpException.missingParameter(name);
+			}
+			String trimmed = text.trim();
+			if (trimmed.isEmpty()) {
+				throw McpException.invalidParameter(name + " is empty");
+			}
+			List<int[]> parsed = new ArrayList<>();
+			for (String token : trimmed.split("\\s+")) {
+				if (token.length() % 2 != 0) {
+					throw McpException.invalidParameter(name +
+						" has an odd number of hex digits in '" + token +
+						"'; write whole bytes such as 48 8b" + (allowWildcards ? " ??" : ""));
+				}
+				for (int i = 0; i < token.length(); i += 2) {
+					String pair = token.substring(i, i + 2);
+					if (pair.equals("??")) {
+						if (!allowWildcards) {
+							throw McpException.invalidParameter(
+								name + " cannot contain ?? wildcards");
+						}
+						parsed.add(new int[] { 0, 0 });
+						continue;
+					}
+					int hi = Character.digit(pair.charAt(0), 16);
+					int lo = Character.digit(pair.charAt(1), 16);
+					if (hi < 0 || lo < 0) {
+						throw McpException.invalidParameter(name + " contains '" + pair +
+							"', which is not a hex byte (use two hex digits per byte" +
+							(allowWildcards ? " or ?? for any byte" : "") + ")");
+					}
+					parsed.add(new int[] { hi << 4 | lo, 0xff });
+				}
+			}
+			byte[] values = new byte[parsed.size()];
+			byte[] masks = new byte[parsed.size()];
+			int wild = 0;
+			for (int i = 0; i < values.length; i++) {
+				values[i] = (byte) parsed.get(i)[0];
+				masks[i] = (byte) parsed.get(i)[1];
+				if (masks[i] == 0) {
+					wild++;
+				}
+			}
+			return new HexBytes(values, wild > 0 ? masks : null, wild == values.length);
+		}
 	}
 
 	private static String str(Address addr) {
