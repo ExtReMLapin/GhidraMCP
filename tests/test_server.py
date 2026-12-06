@@ -72,12 +72,22 @@ WRITE_CALLS = [
 ]
 
 
+DATA_TYPE_READ_TOOLS = {"list_data_types", "get_data_type", "list_data_type_categories"}
+DATA_TYPE_WRITE_TOOLS = {
+    "define_c_types", "create_struct", "create_union", "create_enum", "create_typedef",
+    "create_function_definition", "add_struct_field", "update_struct_field",
+    "delete_struct_field", "set_enum_value", "delete_enum_value", "rename_data_type",
+    "delete_data_type", "apply_data_type",
+}
+
+
 @pytest.mark.parametrize("capabilities", [None, set(), {"gui_context"}])
 def test_read_only_hides_only_modification_tools(capabilities):
     backend = GhidraBackend("http://127.0.0.1:1/")
     writable = tool_names(create_server(backend, capabilities=capabilities))
     readonly = tool_names(create_server(backend, capabilities=capabilities, read_only=True))
-    assert writable - readonly == {name for name, _ in WRITE_CALLS}
+    assert writable - readonly == {name for name, _ in WRITE_CALLS} | DATA_TYPE_WRITE_TOOLS
+    assert DATA_TYPE_READ_TOOLS <= readonly
     assert readonly <= writable
 
 

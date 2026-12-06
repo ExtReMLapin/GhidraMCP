@@ -224,6 +224,35 @@ def create_server(
         bytes are shown as '??' and listed in `gaps`."""
         return get("read_memory", address=address, length=length)
 
+    # ---- Data types (read-only part) -------------------------------------------------------
+
+    @mcp.tool()
+    def list_data_types(
+        filter: str | None = None,
+        category: str | None = None,
+        kind: Literal["struct", "union", "enum", "typedef", "function", "pointer", "array",
+                      "builtin", "other"] | None = None,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> Result:
+        """List data types (name, path, kind, size), optionally filtered by a case-insensitive
+        name substring, a category such as "/ghidra-mcp", and kind. Pointers and arrays are only
+        listed when kind asks for them."""
+        return get("data_types", filter=filter, category=category, kind=kind, offset=offset,
+                   limit=limit)
+
+    @mcp.tool()
+    def get_data_type(name: str) -> Result:
+        """Get a data type's full definition: fields with offsets for structs and unions, values
+        for enums, the base type of typedefs, and a C declaration. `name` may be a C type name or
+        a full path such as "/ghidra-mcp/foo"."""
+        return get("data_type", name=name)
+
+    @mcp.tool()
+    def list_data_type_categories(offset: int = 0, limit: int = 200) -> Result:
+        """List data type category paths."""
+        return get("data_type_categories", offset=offset, limit=limit)
+
     # Unknown/hidden tool names are rejected by FastMCP before any backend request.
     if read_only:
         return mcp
@@ -294,34 +323,7 @@ def create_server(
         clears it."""
         return post("set_disassembly_comment", address=address, comment=comment)
 
-    # ---- Data types ------------------------------------------------------------------------
-
-    @mcp.tool()
-    def list_data_types(
-        filter: str | None = None,
-        category: str | None = None,
-        kind: Literal["struct", "union", "enum", "typedef", "function", "pointer", "array",
-                      "builtin", "other"] | None = None,
-        offset: int = 0,
-        limit: int = 100,
-    ) -> Result:
-        """List data types (name, path, kind, size), optionally filtered by a case-insensitive
-        name substring, a category such as "/ghidra-mcp", and kind. Pointers and arrays are only
-        listed when kind asks for them."""
-        return get("data_types", filter=filter, category=category, kind=kind, offset=offset,
-                   limit=limit)
-
-    @mcp.tool()
-    def get_data_type(name: str) -> Result:
-        """Get a data type's full definition: fields with offsets for structs and unions, values
-        for enums, the base type of typedefs, and a C declaration. `name` may be a C type name or
-        a full path such as "/ghidra-mcp/foo"."""
-        return get("data_type", name=name)
-
-    @mcp.tool()
-    def list_data_type_categories(offset: int = 0, limit: int = 200) -> Result:
-        """List data type category paths."""
-        return get("data_type_categories", offset=offset, limit=limit)
+    # ---- Data types (modifications) --------------------------------------------------------
 
     @mcp.tool()
     def define_c_types(
