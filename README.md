@@ -33,7 +33,7 @@ ghidraMCP is an Model Context Protocol server for allowing LLMs to autonomously 
 
 > **About this fork.** Fork of [LaurieWired/GhidraMCP](https://github.com/LaurieWired/GhidraMCP).
 > Several useful upstream PRs have been sitting open for months, so this fork merges the ones
-> that fit and adds what was missing. Tested on Windows with Ghidra 12.1.4,
+> that fit and adds what was missing. Tested on Windows with Ghidra 12.1.4 and 12.2,
 > headless. The GUI path is untouched but not tested here.
 >
 > What changes, and what you get:
@@ -51,6 +51,11 @@ ghidraMCP is an Model Context Protocol server for allowing LLMs to autonomously 
 > - **Missed code.** `disassemble_range` lists code outside any function and `create_function`
 >   makes one. On raw firmware auto-analysis skips code, and there was no way to say
 >   "this is a function".
+> - **ARM/Thumb and the rest of the day-to-day work.** `disassemble_at` with a mode, labels,
+>   all five comment types (read and write), manual references, function attributes such as
+>   `no_return`, a call graph deeper than one level, local variables and jump tables.
+> - **One-step setup.** A Claude Code plugin and a `ghidra-mcp setup` command find or fetch
+>   Ghidra, the matching JDK and the extension, after asking you.
 > - **MCP metadata.** Every tool has a title and read-only/destructive hints, so a client can
 >   ask for confirmation on writes only. Tools with big outputs ask the client to keep more
 >   text inline.
@@ -62,13 +67,21 @@ https://github.com/user-attachments/assets/36080514-f227-44bd-af84-78e29ee1d7f9
 
 
 # Features
-MCP Server + Ghidra Plugin
+MCP Server + Ghidra Plugin. 68 tools: 34 only read. The other 34 change the program or the project, and `--read-only` removes them all except `open_binary` (it writes project files, never the program).
 
-- Decompile and analyze binaries in Ghidra
-- Automatically rename methods and data
-- List methods, classes, imports, and exports
-- Define custom structs, unions, enums, typedefs, and function types (from C declarations or field by field), edit them, and apply them to memory, variables, and function signatures
-- Search, read, and patch raw bytes (`search_bytes`, `get_bytes`, `write_bytes`)
+| Area | Tools | What it is for |
+|---|---|---|
+| Open a file (headless) | `open_binary`, `ghidra_status`, `save_program` | Start with no Ghidra window. Analysis is kept per file content, so renames survive a reopen |
+| Read code | `decompile_function`, `decompile_function_by_address`, `disassemble_function`, `disassemble_range`, `get_function_by_address`, `get_current_function`, `get_current_address` | Read a function as C or assembly, or any range, including code outside functions |
+| Browse the program | `list_functions`, `list_methods`, `list_classes`, `list_namespaces`, `list_segments`, `list_imports`, `list_exports`, `list_data_items`, `list_strings`, `list_symbols`, `search_functions_by_name`, `get_program_info` | Paged listings and search |
+| Follow the code | `get_xrefs_to`, `get_xrefs_from`, `get_function_xrefs`, `get_function_calls`, `get_call_graph`, `get_function_variables`, `list_jump_tables` | Who calls what, to any depth, plus real variable names and `switch` targets |
+| Raw bytes | `get_bytes`, `read_memory`, `search_bytes`, `write_bytes` | Search with `??` wildcards, patch only if the bytes are what you expect |
+| Missed code (ARM/Thumb) | `disassemble_at`, `create_function`, `set_register_value` | Pick ARM or Thumb, turn code the analysis skipped into a function |
+| Names and notes | `rename_function`, `rename_function_by_address`, `rename_data`, `rename_variable`, `create_label`, `delete_label`, `get_comments`, `set_comment`, `set_decompiler_comment`, `set_disassembly_comment` | Name things and keep notes, all five comment types readable |
+| Functions | `set_function_prototype`, `set_local_variable_type`, `set_function_attributes`, `add_reference`, `remove_reference` | Fix signatures, mark `no_return`, add the jump the analysis missed |
+| Data types | `list_data_types`, `get_data_type`, `list_data_type_categories`, `create_struct`, `create_union`, `create_enum`, `create_typedef`, `create_function_definition`, `define_c_types`, `add_struct_field`, `update_struct_field`, `delete_struct_field`, `set_enum_value`, `delete_enum_value`, `rename_data_type`, `delete_data_type`, `apply_data_type` | Define structs, enums and typedefs (from C text or field by field), then apply them |
+
+Every tool has a title and read-only / destructive hints, so a client can ask for confirmation on writes only.
 
 # Installation
 
