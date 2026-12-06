@@ -6,13 +6,17 @@ on:
     tags: [ "v*" ]
   pull_request:
     branches: [ "main" ]
+  workflow_dispatch:
 
 jobs:
-  build:
+  # One extension per Ghidra version: Ghidra only loads an extension built for its own version
+  # (extension.properties uses @extversion@, filled in from GHIDRA_INSTALL_DIR at build time).
+  extension:
     runs-on: ubuntu-latest
-    env:
-      GHIDRA_VERSION: 12.1.4
-      GHIDRA_DATE: 20260921
+    strategy:
+      fail-fast: false
+      matrix:
+        ghidra: [ "12.1.4", "12.2" ]
 
     steps:
     - uses: actions/checkout@v7
@@ -31,21 +35,39 @@ jobs:
     - name: Set up uv
       uses: astral-sh/setup-uv@v10.4.2
 
-    - name: Download Ghidra
+    - name: Download Ghidra ${{ matrix.ghidra }}
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
-        wget --no-verbose -O ghidra.zip https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_${GHIDRA_VERSION}_build/ghidra_${GHIDRA_VERSION}_PUBLIC_${GHIDRA_DATE}.zip
+        release="repos/NationalSecurityAgency/ghidra/releases/tags/Ghidra_${{ matrix.ghidra }}_build"
+        select='.assets[] | select((.name | contains("_PUBLIC_")) and (.name | endswith(".zip")))'
+        url=$(gh api "$release" --jq "$select | .browser_download_url")
+        digest=$(gh api "$release" --jq "$select | .digest")
+        wget --no-verbose -O ghidra.zip "$url"
+        echo "${digest#sha256:}  ghidra.zip" | sha256sum -c -
         7z x -bd ghidra.zip
-        echo "GHIDRA_INSTALL_DIR=$PWD/ghidra_${GHIDRA_VERSION}_PUBLIC" >> "$GITHUB_ENV"
+        echo "GHIDRA_INSTALL_DIR=$(ls -d "$PWD"/ghidra_*_PUBLIC | head -n 1)" >> "$GITHUB_ENV"
 
     - name: Build Ghidra extension
       working-directory: extension
       run: gradle buildExtension
 
-    - name: Build Python package
-      run: uv build
-
     - name: Python tests (including headless integration)
       run: uv run --extra headless pytest -v
+
+    - name: Upload extension
+      uses: actions/upload-artifact@v7
+      with:
+        name: extension-ghidra-${{ matrix.ghidra }}
+        path: extension/dist/*.zip
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Set up uv
+      uses: astral-sh/setup-uv@v10.4.2
 
     - name: Tag matches the package version
       if: startsWith(github.ref, 'refs/tags/v')
@@ -56,22 +78,21 @@ jobs:
           exit 1
         fi
 
-    - name: Assemble release directory
-      run: |
-        mkdir release
-        cp extension/dist/*.zip release/
-        cp dist/*.whl dist/*.tar.gz release/
-        cp bridge_mcp_ghidra.py release/
+    - name: Build Python package
+      run: uv build
 
-    - name: Upload artifact
+    - name: Upload Python package
       uses: actions/upload-artifact@v7
       with:
-        name: GhidraMCP-artifact
-        path: release/*
+        name: python
+        path: |
+          dist/*.whl
+          dist/*.tar.gz
+          bridge_mcp_ghidra.py
 
   release:
-    # Only for tags such as v2.1.0, and only if build and tests passed.
-    needs: build
+    # Only for tags such as v2.1.0, and only if every build and test above passed.
+    needs: [ extension, python ]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -80,11 +101,11 @@ jobs:
     steps:
     - uses: actions/download-artifact@v7
       with:
-        name: GhidraMCP-artifact
         path: release
+        merge-multiple: true
 
     - name: Checksums
-      run: cd release && sha256sum * > SHA256SUMS.txt
+      run: cd release && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
 
     - name: Publish GitHub release
       env:
