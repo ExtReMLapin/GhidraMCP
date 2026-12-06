@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import logging
+import concurrent.futures
+import hashlib
 import os
+import queue
 import shutil
 import sys
 import tempfile
@@ -17,14 +20,25 @@ logger = logging.getLogger("ghidra_mcp.headless")
 
 RESTRICTED_EXTENSIONS_PROPERTY = "ghidra.extensions.classpath.restricted"
 
+NO_PROGRAM_MESSAGE = "No binary is open yet. Call open_binary(path) first."
+
 
 class HeadlessError(RuntimeError):
     pass
 
 
+def file_digest(path: Path, length: int = 12) -> str:
+    """Short SHA-256 of a file's content, used to key its persistent project."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()[:length]
+
+
 @dataclass
 class HeadlessOptions:
-    binary: Path
+    binary: Path | None
     project_dir: Path | None = None
     project_name: str | None = None
     analyze: bool = True
@@ -55,20 +69,33 @@ class HeadlessSession:
     def __init__(self, options: HeadlessOptions, backend: DeferredBackend):
         self.options = options
         self.backend = backend
+        # Where open_binary() creates per-binary projects (None: temporary projects).
+        self.projects_root: Path | None = None
+        # open_binary() is only offered when no binary is pinned with --binary.
+        self.dynamic = options.binary is None
+        # When not empty, open_binary() only accepts files below one of these directories.
+        self.open_roots: list[Path] = []
         self._temp_dir: Path | None = None
         self._project = None
+        self._project_dir: Path | None = None
         self._program = None
         self._consumer = None
         self._server = None
         self._monitor = None
         self._closing = threading.Event()
+        self._jobs: queue.Queue = queue.Queue()
+        self._lock = threading.Lock()
+        # Set when a load was abandoned: the half-analyzed program must not be saved.
+        self._discard_changes = False
+        self._generation = 0  # bumped by every open request
+        self._load_generation = 0  # generation of the program being loaded/served
 
     # ---- lifecycle -------------------------------------------------------------------------
 
     def start(self) -> None:
         """Validates options and starts the JVM."""
         binary = self.options.binary
-        if not binary.is_file():
+        if binary is not None and not binary.is_file():
             raise HeadlessError(f"Binary not found: {binary}")
         self._start_jvm()
 
@@ -78,16 +105,19 @@ class HeadlessSession:
         self._serve()
 
     def run(self) -> None:
-        """Loads the program, then blocks until request_stop(). Load failures are reported to
-        tool calls instead of raised."""
-        try:
-            self.load()
-        except Exception as e:
-            if not self._closing.is_set():
-                logger.exception("Headless startup failed")
-                self.backend.set_failed(f"{e.__class__.__name__}: {e}")
-        while not self._closing.wait(0.5):
-            pass
+        """Loads the initial program (if any), then runs jobs posted from other threads (opening
+        another binary, saving) until request_stop(). Load failures are reported to tool calls
+        instead of raised."""
+        if self.options.binary is not None:
+            self._load_reporting_errors()
+        else:
+            self.backend.set_failed(NO_PROGRAM_MESSAGE, status="no program")
+        while not self._closing.is_set():
+            try:
+                job = self._jobs.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            job()
 
     def request_stop(self) -> None:
         """Thread-safe: interrupts analysis and makes run() return."""
@@ -98,11 +128,116 @@ class HeadlessSession:
 
     def close(self) -> None:
         self._closing.set()
+        self._release_current()
+
+    # ---- thread-safe API used by MCP tools ---------------------------------------------------
+
+    def options_for(
+        self,
+        binary: Path,
+        analyze: bool = True,
+        language: str | None = None,
+        compiler: str | None = None,
+    ) -> HeadlessOptions:
+        """Options for opening `binary` in its own project under projects_root.
+
+        The project is keyed by the file's content, so a modified file at the same path is
+        analyzed afresh instead of reusing a stale analysis (and an unchanged file that was
+        moved keeps its analysis)."""
+        return HeadlessOptions(
+            binary=binary,
+            project_dir=self.projects_root,
+            project_name=f"{binary.stem}_{file_digest(binary)}",
+            analyze=analyze,
+            save=self.options.save,
+            ghidra_install_dir=self.options.ghidra_install_dir,
+            extension_jar=self.options.extension_jar,
+            language=language,
+            compiler=compiler,
+        )
+
+    def request_open(self, options: HeadlessOptions) -> None:
+        """Thread-safe: closes the current program (saving it if its project is persistent) and
+        opens `options.binary` instead. Progress is visible through the backend's status."""
+        with self._lock:
+            self._generation += 1
+            generation = self._generation
+            self.backend.reset("queued")
+            monitor = self._monitor
+            if monitor is not None:
+                monitor.cancel()  # abandon the analysis of the program being replaced
+        self._jobs.put(lambda: self._switch(options, generation))
+
+    def call_on_main(self, fn) -> concurrent.futures.Future:
+        """Thread-safe: runs fn() on the Ghidra thread once queued jobs are done."""
+        future: concurrent.futures.Future = concurrent.futures.Future()
+
+        def job() -> None:
+            if not future.set_running_or_notify_cancel():
+                return
+            try:
+                future.set_result(fn())
+            except BaseException as e:  # noqa: BLE001 - handed to the caller
+                future.set_exception(e)
+
+        self._jobs.put(job)
+        return future
+
+    def save_program(self) -> dict:
+        """Saves the current program to its project. Must run on the Ghidra thread."""
+        if self._program is None:
+            raise HeadlessError(NO_PROGRAM_MESSAGE)
+        if self._temp_dir is not None:
+            raise HeadlessError("The program lives in a temporary project; nothing is kept")
+        changed = bool(self._program.isChanged())
+        if changed:
+            self._program.save("ghidra-mcp save_program", self._task_monitor())
+        return {"program": str(self._program.getName()), "saved": changed}
+
+    def describe(self) -> dict:
+        opts = self.options
+        return {
+            "binary": str(opts.binary) if opts.binary is not None else None,
+            "status": self.backend.status,
+            "error": self.backend.failure if self.backend.status == "failed" else None,
+            "project_dir": str(self._project_dir) if self._project_dir is not None else None,
+            "project_name": opts.project_name,
+            "temporary_project": self._temp_dir is not None,
+        }
+
+    # ---- loading on the Ghidra thread --------------------------------------------------------
+
+    def _superseded(self) -> bool:
+        return self._load_generation != self._generation or self._closing.is_set()
+
+    def _switch(self, options: HeadlessOptions, generation: int) -> None:
+        if generation != self._generation:
+            return  # a newer open request is already queued
+        try:
+            self._release_current()
+        except Exception:
+            logger.exception("Error while closing the previous program")
+        self.options = options
+        self._load_generation = generation
+        self._load_reporting_errors()
+
+    def _load_reporting_errors(self) -> None:
+        try:
+            self.load()
+        except Exception as e:
+            if self._superseded():
+                logger.info("Loading %s was abandoned", self.options.binary)
+                self._discard_changes = True
+                return
+            logger.exception("Loading %s failed", self.options.binary)
+            self.backend.set_failed(f"{e.__class__.__name__}: {e}")
+
+    def _release_current(self) -> None:
         try:
             if self._server is not None:
                 self._server.stop()
             if self._program is not None:
-                if self._should_save() and self._program.isChanged():
+                if self._should_save() and not self._discard_changes and self._program.isChanged():
                     logger.info("Saving %s", self._program.getName())
                     self._program.save("ghidra-mcp headless session", self._task_monitor())
                 elif self._program.isChanged():
@@ -111,8 +246,12 @@ class HeadlessSession:
             if self._project is not None:
                 self._project.close()
         finally:
+            self._server = self._program = self._consumer = self._project = None
+            self._project_dir = None
+            self._discard_changes = False
             if self._temp_dir is not None:
                 shutil.rmtree(self._temp_dir, ignore_errors=True)
+                self._temp_dir = None
 
     # ---- internals -------------------------------------------------------------------------
 
@@ -190,6 +329,7 @@ class HeadlessSession:
         else:
             self._temp_dir = Path(tempfile.mkdtemp(prefix="ghidra-mcp-"))
             project_dir = self._temp_dir
+        self._project_dir = project_dir
         name = opts.project_name or f"{opts.binary.stem}_ghidra_mcp"
         try:
             return pyghidra.open_project(str(project_dir), name, create=True)
@@ -235,11 +375,17 @@ class HeadlessSession:
             self.backend.status = "analyzing"
             logger.info("Analyzing %s (this can take a while)", self._program.getName())
             self._monitor = TaskMonitorAdapter(True)
-            pyghidra.analyze(self._program, self._monitor)
-            self._monitor = None
-            # pyghidra.analyze cancels its monitor on completion, so check our own flag.
-            if self._closing.is_set():
-                raise HeadlessError("Analysis was interrupted by shutdown")
+            try:
+                pyghidra.analyze(self._program, self._monitor)
+            finally:
+                self._monitor = None
+            # pyghidra.analyze cancels its monitor on completion, so check our own flags.
+            if self._superseded():
+                raise HeadlessError("Analysis was interrupted")
+            if self._should_save() and self._program.isChanged():
+                # Keep the analysis even if the MCP client kills this process later.
+                logger.info("Saving the analysis of %s", self._program.getName())
+                self._program.save("ghidra-mcp analysis", self._task_monitor())
 
     def _serve(self) -> None:
         import jpype
@@ -248,4 +394,6 @@ class HeadlessSession:
         self._server = backend_cls.start(self._program, 0)
         url = f"http://127.0.0.1:{self._server.getPort()}/"
         logger.info("Serving %s on %s", self._program.getName(), url)
-        self.backend.set_ready(url)
+        with self._lock:
+            if self._load_generation == self._generation:
+                self.backend.set_ready(url)

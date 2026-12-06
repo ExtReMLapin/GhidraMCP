@@ -45,3 +45,40 @@ def test_read_only_reaches_server_in_both_modes(monkeypatch, tmp_path, headless,
     cli.main(command)
     assert len(received) == 1
     assert received[0]["read_only"] is read_only
+
+
+def test_headless_without_binary_reaches_server_with_session_and_roots(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from ghidra_mcp import cli
+    from ghidra_mcp import headless as headless_module
+
+    received = []
+    session = SimpleNamespace(start=lambda: None, run=lambda: None,
+                              close=lambda: None, request_stop=lambda: None)
+    monkeypatch.setattr(cli, "GhidraBackend", lambda *args: SimpleNamespace())
+    monkeypatch.setattr(cli, "create_server", lambda *args, **kwargs: received.append(kwargs))
+    monkeypatch.setattr(cli, "serve", lambda *args: None)
+    monkeypatch.setattr(headless_module, "HeadlessSession", lambda *args: session)
+    monkeypatch.setattr(headless_module, "protect_stdout", lambda: None)
+    monkeypatch.setattr(cli.threading, "Thread", lambda **kw: SimpleNamespace(start=kw["target"]))
+    monkeypatch.setattr(cli.os, "_exit", lambda code: None)
+    roots, projects = tmp_path / "samples", tmp_path / "projects"
+    roots.mkdir()
+    cli.main(["--headless", "--projects-root", str(projects), "--open-root", str(roots)])
+    assert received[0]["headless"] is session
+    assert session.projects_root == projects.resolve()
+    assert session.open_roots == [roots.resolve()]
+
+
+def test_headless_open_root_must_be_a_directory(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from ghidra_mcp import cli
+    from ghidra_mcp import headless as headless_module
+
+    session = SimpleNamespace(start=lambda: None, run=lambda: None,
+                              close=lambda: None, request_stop=lambda: None)
+    monkeypatch.setattr(cli, "GhidraBackend", lambda *args: SimpleNamespace())
+    monkeypatch.setattr(headless_module, "HeadlessSession", lambda *args: session)
+    monkeypatch.setattr(headless_module, "protect_stdout", lambda: None)
+    with pytest.raises(SystemExit):
+        cli.main(["--headless", "--open-root", str(tmp_path / "missing")])

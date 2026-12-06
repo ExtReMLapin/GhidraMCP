@@ -133,6 +133,24 @@ prevent auto-analysis or project saves, or make model analysis immune to prompt
 injection. Decompiled code, strings and symbol names remain untrusted evidence;
 read-only mode leaves that evidence intact.
 
+## Headless without a fixed binary
+
+In headless mode `--binary` is optional. Without it the server starts empty and the
+model opens files on demand with `open_binary(path)` (then `ghidra_status`, `save_program`):
+
+```sh
+uvx --from git+https://github.com/ExtReMLapin/GhidraMCP "ghidra-mcp[headless]" ghidra-mcp --headless     --projects-root ~/ghidra/projects --open-root ~/firmware
+```
+
+- `--projects-root DIR` keeps one Ghidra project per binary, keyed by the file's **content**
+  (a firmware patched in place is analyzed afresh; an unchanged file that moved keeps its
+  analysis and your renames/comments). Without it, projects are temporary.
+- `--open-root DIR` (repeatable) restricts `open_binary` to files below DIR. Without it any
+  readable file can be opened, so set it whenever the model reads untrusted material.
+- With `--binary`, the server keeps the upstream behavior: one pinned program, no `open_binary`.
+- With `--read-only`, `save_program` is not offered; `open_binary` stays available.
+- Opening another binary saves the current one, except when its analysis was interrupted.
+
 # Building from Source
 1. Set `GHIDRA_INSTALL_DIR` to your Ghidra 12.1.4 directory
 2. Build the extension with Gradle (Java 21) by running:
