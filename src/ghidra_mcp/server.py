@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
+from pathlib import Path
 from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
@@ -22,6 +24,15 @@ paginated: pass offset/limit and check has_more. Prefer the address-based tools 
 since function names can be ambiguous. To define structs, unions, enums, and typedefs prefer
 define_c_types with plain C (no #include or #define); inspect types with get_data_type and use them
 with apply_data_type, set_local_variable_type, or set_function_prototype.
+"""
+
+HEADLESS_INSTRUCTIONS = """
+This server runs Ghidra headless: no Ghidra window is needed. To analyze a file (EXE, DLL, ELF,
+firmware...), call open_binary with its absolute path; it imports and auto-analyzes it in a
+persistent per-binary project (re-opening the same file later reuses that analysis and your
+renames/comments). Large binaries can take minutes to analyze: if open_binary returns before the
+status is "ready", poll ghidra_status. Only one binary is open at a time; opening another one saves
+and closes the current one.
 """
 
 Result = dict[str, Any]
@@ -57,6 +68,7 @@ def create_server(
     capabilities: set[str] | None = None,
     *,
     read_only: bool = False,
+    headless: Any = None,
 ) -> FastMCP:
     """Builds the MCP server.
 
@@ -64,7 +76,8 @@ def create_server(
     startup) every tool allowed by the session policy is registered.
     `read_only` omits all modification tools, including when capabilities are unknown.
     """
-    mcp = FastMCP("ghidra-mcp", instructions=INSTRUCTIONS, host=host, port=port)
+    instructions = INSTRUCTIONS + (HEADLESS_INSTRUCTIONS if headless is not None else "")
+    mcp = FastMCP("ghidra-mcp", instructions=instructions, host=host, port=port)
     gui_context = capabilities is None or CAP_GUI_CONTEXT in capabilities
 
     def call(method: str, endpoint: str, **params: Any) -> Any:
@@ -78,6 +91,9 @@ def create_server(
 
     def post(endpoint: str, **params: Any) -> Any:
         return call("POST", endpoint, **params)
+
+    if headless is not None:
+        _register_headless_tools(mcp, backend, headless)
 
     # ---- Program ---------------------------------------------------------------------------
 
@@ -492,3 +508,62 @@ def create_server(
         return post("apply_data_type", address=address, type=type, clear_existing=clear_existing)
 
     return mcp
+
+
+def _register_headless_tools(mcp: FastMCP, backend, session) -> None:
+    from ghidra_mcp.headless import HeadlessError
+
+    def wait_for(wait_seconds: float) -> Result:
+        deadline = time.monotonic() + max(0.0, min(wait_seconds, 600.0))
+        while True:
+            remaining = deadline - time.monotonic()
+            if backend.wait_ready(max(0.0, min(remaining, 1.0))):
+                break
+            if remaining <= 0:
+                break
+        info = session.describe()
+        if info["status"] == "failed":
+            raise ToolError(f"Opening {info['binary']} failed: {info['error']}")
+        if info["status"] != "ready":
+            info["hint"] = "Still loading/analyzing; call ghidra_status later."
+        return info
+
+    @mcp.tool()
+    def open_binary(
+        path: str,
+        analyze: bool = True,
+        wait_seconds: float = 120,
+        language: str | None = None,
+        compiler: str | None = None,
+    ) -> Result:
+        """Open a binary (EXE, DLL, SO, ELF, firmware...) in headless Ghidra: imports it into a
+        persistent per-binary project (or reuses the existing one) and auto-analyzes it. Closes
+        and saves the previously open binary. Waits up to wait_seconds for analysis, then returns
+        the status ("ready", or still "importing"/"analyzing": poll ghidra_status). language and
+        compiler (e.g. "x86:LE:64:default", "windows") are only needed for raw binaries."""
+        binary = Path(path).expanduser()
+        if not binary.is_absolute():
+            raise ToolError(f"Pass an absolute path, got: {path}")
+        binary = binary.resolve()
+        if not binary.is_file():
+            raise ToolError(f"File not found: {binary}")
+        session.request_open(session.options_for(binary, analyze, language, compiler))
+        return wait_for(wait_seconds)
+
+    @mcp.tool()
+    def ghidra_status(wait_seconds: float = 0) -> Result:
+        """Which binary is open and whether it is ready ("no program", "queued", "opening project",
+        "importing", "analyzing", "ready" or "failed"). Optionally waits up to wait_seconds for
+        the current load to finish."""
+        if wait_seconds > 0:
+            return wait_for(wait_seconds)
+        return session.describe()
+
+    @mcp.tool()
+    def save_program() -> Result:
+        """Save the open program (renames, comments, types) to its Ghidra project now. Changes are
+        also saved automatically when another binary is opened or the server stops."""
+        try:
+            return session.call_on_main(session.save_program).result(timeout=120)
+        except HeadlessError as e:
+            raise ToolError(str(e)) from e

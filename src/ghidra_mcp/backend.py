@@ -120,10 +120,24 @@ class DeferredBackend(GhidraBackend):
         self.status = "ready"
         self._ready.set()
 
-    def set_failed(self, message: str) -> None:
+    def set_failed(self, message: str, status: str = "failed") -> None:
         self._failure = message
-        self.status = "failed"
+        self.status = status
         self._ready.set()
+
+    def reset(self, status: str) -> None:
+        """Marks the backend as loading again (a different program is being opened)."""
+        self._ready.clear()
+        self._failure = None
+        self.status = status
+
+    def wait_ready(self, timeout: float) -> bool:
+        """Waits until the program is served or failed; returns False on timeout."""
+        return self._ready.wait(timeout)
+
+    @property
+    def failure(self) -> str | None:
+        return self._failure
 
     def request(self, method: str, endpoint: str, params: dict[str, Any] | None = None) -> Any:
         if not self._ready.wait(self.wait_timeout):

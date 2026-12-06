@@ -67,7 +67,11 @@ def build_parser() -> argparse.ArgumentParser:
         "headless mode", "Run Ghidra in-process via PyGhidra instead of connecting to the GUI"
     )
     headless.add_argument("--headless", action="store_true", help="Enable headless mode")
-    headless.add_argument("--binary", type=Path, help="Binary to import/open (required)")
+    headless.add_argument(
+        "--binary",
+        type=Path,
+        help="Binary to import/open at startup (optional: the open_binary tool loads one later)",
+    )
     headless.add_argument(
         "--project",
         type=Path,
@@ -75,6 +79,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     headless.add_argument(
         "--project-name", help="Ghidra project name (default: <binary>_ghidra_mcp)"
+    )
+    headless.add_argument(
+        "--projects-root",
+        type=Path,
+        help="Directory where open_binary keeps one project per binary "
+        "(default: temporary projects, discarded on exit)",
     )
     headless.add_argument(
         "--no-analyze", action="store_true", help="Skip auto-analysis of the program"
@@ -117,9 +127,6 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.headless and args.binary is None:
-        parser.error("--headless requires --binary")
-
     # stdout carries the MCP stdio stream, so logs must go to stderr.
     logging.basicConfig(
         level=logging.INFO, stream=sys.stderr, format="%(levelname)s:%(name)s:%(message)s"
@@ -163,7 +170,7 @@ def run_headless(args: argparse.Namespace) -> None:
         protect_stdout()
 
     options = HeadlessOptions(
-        binary=args.binary.expanduser().resolve(),
+        binary=args.binary.expanduser().resolve() if args.binary is not None else None,
         project_dir=args.project,
         project_name=args.project_name,
         analyze=not args.no_analyze,
@@ -175,13 +182,23 @@ def run_headless(args: argparse.Namespace) -> None:
     )
     backend = DeferredBackend(args.connect_timeout, args.timeout, args.ready_timeout)
     session = HeadlessSession(options, backend)
+    if args.projects_root is not None:
+        session.projects_root = args.projects_root.expanduser().resolve()
+        session.projects_root.mkdir(parents=True, exist_ok=True)
     try:
         session.start()
     except HeadlessError as e:
         logger.error("%s", e)
         sys.exit(1)
 
-    mcp = create_server(backend, args.mcp_host, args.mcp_port, capabilities=set(), read_only=args.read_only)
+    mcp = create_server(
+        backend,
+        args.mcp_host,
+        args.mcp_port,
+        capabilities=set(),
+        read_only=args.read_only,
+        headless=session,
+    )
 
     def serve_then_stop() -> None:
         try:
