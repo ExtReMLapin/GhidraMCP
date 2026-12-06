@@ -418,3 +418,257 @@ asyncio.run(main())
         assert result["blocked"] is True
     else:
         assert "rename_function" in result["tools"]
+
+
+# ---- disassemble_range and create_function ------------------------------------------------------
+
+
+def hex_addr(value: int) -> str:
+    return f"{value:#x}"
+
+
+def text_block(mcp) -> dict:
+    return next(s for s in call(mcp, "list_segments")["items"] if s["name"] == ".text")
+
+
+def test_disassemble_range_matches_disassemble_function(headless):
+    _, _, mcp = headless
+    fns = functions(mcp)
+    info = call(mcp, "get_function_by_address", address=fns["add_numbers"])
+    expected = call(mcp, "disassemble_function", address=fns["add_numbers"])["items"]
+    ranged = call(mcp, "disassemble_range", start=info["body_start"], length=info["body_size"])
+    assert ranged["total"] == len(expected) and not ranged["has_more"]
+    assert all(line["kind"] == "instruction" for line in ranged["items"])
+    keys = ("address", "bytes", "instruction", "comment")
+    assert [{k: line[k] for k in keys} for line in ranged["items"]] == [
+        {k: line[k] for k in keys} for line in expected]
+    assert all(line["length"] == len(line["bytes"]) // 2 for line in ranged["items"])
+
+    # `end` is exclusive and gives the same listing as `length`.
+    end = hex_addr(int(info["body_start"], 16) + info["body_size"])
+    assert call(mcp, "disassemble_range", start=info["body_start"], end=end) == ranged
+    first_len = expected[0]["bytes"]
+    one = call(mcp, "disassemble_range", start=info["body_start"],
+               end=hex_addr(int(info["body_start"], 16) + len(first_len) // 2))
+    assert [line["address"] for line in one["items"]] == [expected[0]["address"]]
+
+
+def test_disassemble_range_starts_at_the_instruction_containing_start(headless):
+    _, _, mcp = headless
+    fns = functions(mcp)
+    lines = call(mcp, "disassemble_function", address=fns["compute"])["items"]
+    wide = next(line for line in lines if len(line["bytes"]) >= 4)  # at least 2 bytes
+    inside = hex_addr(int(wide["address"], 16) + 1)
+    ranged = call(mcp, "disassemble_range", start=inside, length=1)["items"]
+    assert [line["address"] for line in ranged] == [wide["address"]]
+    assert ranged[0]["bytes"] == wide["bytes"]
+
+
+def test_disassemble_range_reports_undefined_bytes_outside_functions(headless):
+    _, _, mcp = headless
+    text = text_block(mcp)
+    size = min(text["size"], 65536)
+    listing = call(mcp, "disassemble_range", start=text["start"], length=size, limit=2000)
+    items = listing["items"]
+    assert not listing["has_more"] or len(items) == 2000
+    assert {line["kind"] for line in items} <= {"instruction", "data", "undefined"}
+    undefined = [line for line in items if line["kind"] == "undefined"]
+    assert undefined, "fixtures keep alignment padding between functions undefined"
+    for line in undefined[:5]:
+        assert line["instruction"] == "??" and 1 <= line["length"] <= 16
+        assert len(line["bytes"]) == 2 * line["length"]
+        mem = call(mcp, "read_memory", address=line["address"], length=line["length"])
+        assert mem["hex"].replace(" ", "") == line["bytes"]
+    pad = undefined[0]
+    tool_error(mcp, "get_function_by_address", "FUNCTION_NOT_FOUND", address=pad["address"])
+    # A range that starts in the padding lists it first, then continues with code.
+    around = call(mcp, "disassemble_range", start=pad["address"], length=pad["length"] + 16)["items"]
+    assert around[0] == pad
+    # Consecutive units are in address order with no overlap.
+    addresses = [int(line["address"], 16) for line in items]
+    assert addresses == sorted(set(addresses))
+    ends = [a + line["length"] for a, line in zip(addresses, items)]
+    assert all(end <= nxt for end, nxt in zip(ends, addresses[1:]))
+
+
+def test_disassemble_range_lists_defined_data_and_paginates(headless):
+    _, _, mcp = headless
+    item = call(mcp, "list_data_items", limit=1)["items"][0]
+    data = call(mcp, "disassemble_range", start=item["address"], length=1)["items"]
+    assert data[0]["kind"] == "data" and data[0]["address"] == item["address"]
+    assert data[0]["length"] == len(data[0]["bytes"]) // 2 >= 1
+
+    text = text_block(mcp)
+    full = call(mcp, "disassemble_range", start=text["start"], length=256, limit=2000)
+    assert full["total"] > 5
+    page = call(mcp, "disassemble_range", start=text["start"], length=256, offset=2, limit=3)
+    assert page["items"] == full["items"][2:5]
+    assert page["total"] == full["total"] and page["has_more"]
+    assert page["offset"] == 2 and page["limit"] == 3
+    # Read-only: listing twice gives the same result and the function count is unchanged.
+    count = call(mcp, "list_functions", limit=1)["total"]
+    assert call(mcp, "disassemble_range", start=text["start"], length=256, limit=2000) == full
+    assert call(mcp, "list_functions", limit=1)["total"] == count
+
+
+def test_disassemble_range_rejects_bad_ranges(headless):
+    _, backend, mcp = headless
+    text = text_block(mcp)
+    start = int(text["start"], 16)
+    tool_error(mcp, "disassemble_range", "INVALID_PARAMETER", start=text["start"])
+    tool_error(mcp, "disassemble_range", "INVALID_PARAMETER", start=text["start"],
+               end=hex_addr(start + 8), length=8)
+    tool_error(mcp, "disassemble_range", "INVALID_PARAMETER", start=text["start"], end=text["start"])
+    tool_error(mcp, "disassemble_range", "INVALID_PARAMETER", start=text["start"], length=0)
+    tool_error(mcp, "disassemble_range", "too large", start=text["start"], length=65537)
+    tool_error(mcp, "disassemble_range", "too large", start=text["start"],
+               end=hex_addr(start + 65537))
+    tool_error(mcp, "disassemble_range", "BAD_ADDRESS", start="not-an-address", length=4)
+    tool_error(mcp, "disassemble_range", "BAD_ADDRESS", start=text["start"], end="zz")
+    tool_error(mcp, "disassemble_range", "NOT_FOUND", start="0x0", length=4)
+    # The maximum size itself is accepted.
+    assert call(mcp, "disassemble_range", start=text["start"], length=65536, limit=1)["items"]
+    # The Java side validates too, whatever the Python tool lets through.
+    with requests.Session() as s:
+        s.trust_env = False
+        both = s.get(backend.base_url + "disassemble_range", params={
+            "start": text["start"], "end": hex_addr(start + 8), "length": 8}).json()
+        assert both["error"]["code"] == "INVALID_PARAMETER"
+
+
+def test_create_function_refuses_without_changing_the_program(headless):
+    _, _, mcp = headless
+    fns = functions(mcp)
+    before = call(mcp, "list_functions", limit=2000)
+    info = call(mcp, "get_function_by_address", address=fns["add_numbers"])
+    tool_error(mcp, "create_function", "NAME_CONFLICT", address=fns["add_numbers"])
+    inside = hex_addr(int(info["body_start"], 16) + 1)
+    tool_error(mcp, "create_function", "NAME_CONFLICT", address=inside)
+    tool_error(mcp, "create_function", "BAD_ADDRESS", address="not-an-address")
+    tool_error(mcp, "create_function", "NOT_FOUND", address="0x0")
+    tool_error(mcp, "create_function", "INVALID_PARAMETER", address=fns["add_numbers"], name="bad name")
+
+    # Memory that is mapped but not executable cannot be disassembled into a function.
+    data_block = next(s for s in call(mcp, "list_segments")["items"]
+                      if s["name"] in (".rodata", ".rdata", ".data"))
+    assert "x" not in data_block["permissions"]
+    tool_error(mcp, "create_function", "DISASSEMBLY_FAILED", address=data_block["start"])
+    assert call(mcp, "list_functions", limit=2000) == before
+
+
+RAW_CODE = (
+    bytes.fromhex("554889e5905dc3")                 # 0x00: push rbp; mov rbp,rsp; nop; pop rbp; ret
+    + bytes(9)                                       # 0x07: zero padding
+    + bytes.fromhex("b801000000c3")                 # 0x10: mov eax,1; ret
+    + bytes(10)                                      # 0x16
+    + bytes.fromhex("e8ebffffffc3")                 # 0x20: call 0x10; ret
+    + bytes(10)                                      # 0x26
+    + bytes.fromhex("ffffffff")                     # 0x30: not an instruction
+    + bytes(12)                                      # 0x34
+)
+
+
+@pytest.fixture(scope="module")
+def raw_code(tmp_path_factory):
+    """A tiny raw x86-64 blob, imported without auto-analysis: nothing in it is code yet."""
+    pytest.importorskip("pyghidra")
+    from ghidra_mcp.backend import DeferredBackend
+    from ghidra_mcp.headless import HeadlessOptions, HeadlessSession
+    from ghidra_mcp.server import create_server
+
+    blob = tmp_path_factory.mktemp("raw") / "blob.bin"
+    blob.write_bytes(RAW_CODE)
+    backend = DeferredBackend(5, 120, wait_timeout=1)
+    session = HeadlessSession(
+        HeadlessOptions(binary=blob, ghidra_install_dir=Path(GHIDRA), extension_jar=JAR,
+                        analyze=False, language="x86:LE:64:default"),
+        backend,
+    )
+    session.start()
+    session.load()
+    try:
+        yield create_server(backend, capabilities=set())
+    finally:
+        session.close()
+
+
+def raw_base(mcp) -> int:
+    blocks = call(mcp, "list_segments")["items"]
+    assert len(blocks) == 1 and blocks[0]["size"] == len(RAW_CODE)
+    return int(blocks[0]["start"], 16)
+
+
+def test_raw_blob_starts_without_code(raw_code):
+    mcp = raw_code
+    base = raw_base(mcp)
+    assert call(mcp, "list_functions")["total"] == 0
+    listing = call(mcp, "disassemble_range", start=hex_addr(base), length=len(RAW_CODE))
+    assert [line["kind"] for line in listing["items"]] == ["undefined"] * (len(RAW_CODE) // 16)
+    assert "".join(line["bytes"] for line in listing["items"]) == RAW_CODE.hex()
+    assert [line["length"] for line in listing["items"]] == [16] * (len(RAW_CODE) // 16)
+    tool_error(mcp, "create_function", "DISASSEMBLY_FAILED", address=hex_addr(base),
+               disassemble=False)
+    assert call(mcp, "list_functions")["total"] == 0
+
+
+def test_create_function_disassembles_and_names(raw_code):
+    mcp = raw_code
+    base = raw_base(mcp)
+    created = call(mcp, "create_function", address=hex_addr(base), name="prologue_demo")
+    fn = created["function"]
+    assert created["instructions_created"] == 5
+    assert fn["name"] == "prologue_demo" and int(fn["address"], 16) == base
+    assert int(fn["body_start"], 16) == base and int(fn["body_end"], 16) == base + 6
+    assert fn["body_size"] == 7 and not fn["is_thunk"] and not fn["is_external"]
+    assert call(mcp, "get_function_by_address", address=hex_addr(base)) == fn
+    assert [f["name"] for f in call(mcp, "list_functions")["items"]] == ["prologue_demo"]
+
+    lines = call(mcp, "disassemble_function", address=hex_addr(base))["items"]
+    assert [line["bytes"] for line in lines] == ["55", "4889e5", "90", "5d", "c3"]
+    assert "RET" in lines[-1]["instruction"]
+    ranged = call(mcp, "disassemble_range", start=hex_addr(base), length=16)["items"]
+    assert [line["kind"] for line in ranged] == ["instruction"] * 5 + ["undefined"]
+    assert ranged[:5] == [{**line, "kind": "instruction", "length": len(line["bytes"]) // 2}
+                          for line in lines]
+    assert ranged[5] == {"address": ranged[5]["address"], "kind": "undefined", "length": 9,
+                         "bytes": "00" * 9, "instruction": "??", "comment": None}
+
+
+def test_create_function_refuses_duplicates(raw_code):
+    mcp = raw_code
+    base = raw_base(mcp)
+    count = call(mcp, "list_functions")["total"]
+    tool_error(mcp, "create_function", "NAME_CONFLICT", address=hex_addr(base))
+    tool_error(mcp, "create_function", "NAME_CONFLICT", address=hex_addr(base + 3), name="inner")
+    assert call(mcp, "list_functions")["total"] == count
+    assert "inner" not in {f["name"] for f in call(mcp, "list_functions")["items"]}
+
+
+def test_create_function_default_name_and_calls(raw_code):
+    mcp = raw_code
+    base = raw_base(mcp)
+    callee = call(mcp, "create_function", address=hex_addr(base + 0x10))
+    assert callee["function"]["name"].startswith("FUN_") and callee["instructions_created"] == 2
+    assert callee["function"]["body_size"] == 6
+    caller = call(mcp, "create_function", address=hex_addr(base + 0x20), name="caller_demo")
+    assert caller["instructions_created"] == 2 and caller["function"]["body_size"] == 6
+    calls = call(mcp, "get_function_calls", address=hex_addr(base + 0x20), direction="callees")
+    assert [c["name"] for c in calls["callees"]["items"]] == [callee["function"]["name"]]
+    # Creating a function on code that is already disassembled creates no instruction.
+    tool_error(mcp, "create_function", "NAME_CONFLICT", address=hex_addr(base + 0x20))
+
+
+def test_create_function_failures_roll_back(raw_code):
+    mcp = raw_code
+    base = raw_base(mcp)
+    count = call(mcp, "list_functions")["total"]
+    before = call(mcp, "disassemble_range", start=hex_addr(base + 0x30), length=16)
+    tool_error(mcp, "create_function", "DISASSEMBLY_FAILED", address=hex_addr(base + 0x30))
+    assert call(mcp, "disassemble_range", start=hex_addr(base + 0x30), length=16) == before
+    assert [line["kind"] for line in before["items"]] == ["undefined"]
+    tool_error(mcp, "create_function", "INVALID_PARAMETER", address=hex_addr(base + 0x34), name="bad name")
+    tool_error(mcp, "create_function", "NOT_FOUND", address=hex_addr(base + 0x1000))
+    assert call(mcp, "list_functions")["total"] == count
+    # Auto-analysis was never run: only functions we created exist.
+    found = {int(f["address"], 16) for f in call(mcp, "list_functions")["items"]}
+    assert found <= {base, base + 0x10, base + 0x20}
