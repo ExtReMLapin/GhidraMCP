@@ -21,6 +21,7 @@ MCP Server + Ghidra Plugin
 - Automatically rename methods and data
 - List methods, classes, imports, and exports
 - Define custom structs, unions, enums, typedefs, and function types (from C declarations or field by field), edit them, and apply them to memory, variables, and function signatures
+- Search, read, and patch raw bytes (`search_bytes`, `get_bytes`, `write_bytes`)
 
 # Installation
 
@@ -114,6 +115,26 @@ uvx --python 3.13 --from "ghidra-mcp[headless] @ git+https://github.com/LaurieWi
 
 Use the same command and arguments in any of the client configs above. Add `--project DIR` to keep the Ghidra project (and save changes) between runs. On macOS, build Ghidra's decompiler once with `support/gradle/gradlew buildNatives` from the Ghidra directory.
 
+## Byte tools
+
+Three tools work on raw program bytes (hex strings such as `48 8b 05`, addresses as hex strings):
+
+- `search_bytes(pattern, start, end, offset, limit)`: find a byte pattern in initialized memory.
+  `??` matches any byte, e.g. `48 8B ?? 10` (1 to 256 bytes, at least one exact byte). Returns a
+  page of addresses with the bytes found and the containing function. The search walks at most
+  10000 matches; `truncated` says when it stopped there.
+- `get_bytes(address, length)`: up to 4096 bytes as compact hex, like `read_memory` without the
+  ASCII column (unmapped or uninitialized bytes are reported in `gaps`).
+- `write_bytes(address, bytes, expected)`: patch the program database (1 to 1024 bytes) inside one
+  Ghidra transaction. Only initialized, non-overlay blocks are writable and a write cannot cross
+  the end of its block. If `expected` is given, the write is refused with `CONFLICT` unless the
+  current bytes match. The result holds `old_bytes` and `new_bytes`, so a patch can be undone with
+  `write_bytes(address, old_bytes, expected=new_bytes)`. Instructions overlapping the patch are
+  cleared and disassembled again from their former start addresses (`redisassembled` tells
+  whether that worked); defined data, labels and function bodies are not touched.
+
+`write_bytes` is a modification tool: it is not offered with `--read-only`.
+
 ## Read-only MCP sessions
 
 Add `--read-only` to any server command above to expose only analysis tools,
@@ -123,7 +144,7 @@ in GUI or headless mode. For example:
 uvx --from git+https://github.com/LaurieWired/GhidraMCP ghidra-mcp --read-only --ghidra-server http://127.0.0.1:8080/
 ```
 
-The eight rename/type/prototype/comment tools are omitted from `tools/list`.
+The rename/type/prototype/comment tools and `write_bytes` are omitted from `tools/list`.
 Calls to their names are rejected as unknown tools before reaching the backend,
 even if a client cached a writable tool list. The default remains writable.
 
