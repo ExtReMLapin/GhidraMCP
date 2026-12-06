@@ -44,7 +44,7 @@ import ghidra.util.task.TaskMonitor;
  */
 public final class BackendHttpServer {
 
-	public static final String VERSION = "2.2.0";
+	public static final String VERSION = "2.3.0";
 
 	private static final Set<String> ALLOWED_HOSTS = Set.of("127.0.0.1", "localhost", "[::1]");
 
