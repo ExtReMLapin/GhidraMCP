@@ -57,6 +57,9 @@ ghidraMCP is an Model Context Protocol server for allowing LLMs to autonomously 
 >   `no_return`, a call graph deeper than one level, local variables and jump tables.
 > - **One-step setup.** A Claude Code plugin and a `ghidra-mcp setup` command find or fetch
 >   Ghidra, the matching JDK and the extension, after asking you.
+> - **Emulation, patching and undo.** `emulate_function`, `assemble_at`, `undo`/`redo`, memory blocks,
+>   bookmarks, equates, `search_instructions` and `get_pcode`.
+> - **Progress while it loads.** `ghidra_status` tells which analyzer runs and how far it is.
 > - **MCP metadata.** Every tool has a title and read-only/destructive hints, so a client can
 >   ask for confirmation on writes only. Tools with big outputs ask the client to keep more
 >   text inline.
@@ -68,21 +71,28 @@ https://github.com/user-attachments/assets/36080514-f227-44bd-af84-78e29ee1d7f9
 
 
 # Features
-MCP Server + Ghidra Plugin. 68 tools: 34 only read. The other 34 change the program or the project, and `--read-only` removes them all except `open_binary` (it writes project files, never the program).
+MCP Server + Ghidra Plugin. 87 tools: 42 only read. The other 45 change the program or the project, and `--read-only` removes them all except `open_binary` (it writes project files, never the program). Two of the read tools, `get_current_address` and `get_current_function`, follow your cursor and only exist when Ghidra runs with its window.
 
 | Area | Tools | What it is for |
 |---|---|---|
 | Open a file (headless) | `open_binary`, `ghidra_status`, `save_program` | Start with no Ghidra window. Analysis is kept per file content, so renames survive a reopen |
 | Read code | `decompile_function`, `decompile_function_by_address`, `disassemble_function`, `disassemble_range`, `get_function_by_address`, `get_current_function`, `get_current_address` | Read a function as C or assembly, or any range, including code outside functions |
 | Browse the program | `list_functions`, `list_methods`, `list_classes`, `list_namespaces`, `list_segments`, `list_imports`, `list_exports`, `list_data_items`, `list_strings`, `list_symbols`, `search_functions_by_name`, `get_program_info` | Paged listings and search |
-| Follow the code | `get_xrefs_to`, `get_xrefs_from`, `get_function_xrefs`, `get_function_calls`, `get_call_graph`, `get_function_variables`, `list_jump_tables` | Who calls what, to any depth, plus real variable names and `switch` targets |
-| Raw bytes | `get_bytes`, `read_memory`, `search_bytes`, `write_bytes` | Search with `??` wildcards, patch only if the bytes are what you expect |
-| Missed code (ARM/Thumb) | `disassemble_at`, `create_function`, `set_register_value` | Pick ARM or Thumb, turn code the analysis skipped into a function |
+| Follow the code | `get_xrefs_to`, `get_xrefs_from`, `get_function_xrefs`, `get_function_calls`, `get_call_graph`, `get_function_variables`, `list_jump_tables`, `search_instructions`, `get_pcode` | Who calls what, to any depth, real variable names, `switch` targets, a search by mnemonic or constant, and the p-code behind an instruction or a function |
+| Raw bytes | `get_bytes`, `read_memory`, `search_bytes` | Read and search with `??` wildcards |
+| Missed code (ARM/Thumb) | `disassemble_at`, `create_function`, `set_register_value`, `reanalyze` | Pick ARM or Thumb, turn code the analysis skipped into a function, run the analysis again on a range |
+| Run code | `emulate_function` | Emulate a function or a range (x86-64, ARM, Thumb) to decrypt a table or compute a checksum without the hardware. Never writes to the program and never runs anything natively |
+| Patch | `assemble_at`, `write_bytes` | Assemble an instruction at an address (dry run by default), or write raw bytes only if they are what you expect |
+| Memory map | `create_memory_block`, `set_block_permissions`, `set_image_base`, `list_relocations`, `list_entry_points` | Map RAM, MMIO and ROM of a raw firmware, then see what the loader found |
+| Bookmarks and equates | `list_bookmarks`, `set_bookmark`, `delete_bookmark`, `list_equates`, `set_equate`, `clear_equate` | Keep a to-do list in the program, name constants |
+| Undo | `undo`, `redo`, `undo_status` | Take back a change. One write is one step. In the Ghidra window the history is shared with you |
 | Names and notes | `rename_function`, `rename_function_by_address`, `rename_data`, `rename_variable`, `create_label`, `delete_label`, `get_comments`, `set_comment`, `set_decompiler_comment`, `set_disassembly_comment` | Name things and keep notes, all five comment types readable |
 | Functions | `set_function_prototype`, `set_local_variable_type`, `set_function_attributes`, `add_reference`, `remove_reference` | Fix signatures, mark `no_return`, add the jump the analysis missed |
 | Data types | `list_data_types`, `get_data_type`, `list_data_type_categories`, `create_struct`, `create_union`, `create_enum`, `create_typedef`, `create_function_definition`, `define_c_types`, `add_struct_field`, `update_struct_field`, `delete_struct_field`, `set_enum_value`, `delete_enum_value`, `rename_data_type`, `delete_data_type`, `apply_data_type` | Define structs, enums and typedefs (from C text or field by field), then apply them |
 
-Every tool has a title and read-only / destructive hints, so a client can ask for confirmation on writes only.
+Every tool has a title, read-only / destructive hints (so a client can ask for confirmation on writes only) and a declared output schema, checked against real answers in the tests.
+
+While a file loads, `ghidra_status` and `open_binary` report progress: the step out of four (open the project, import, analyze, save), the analyzer that is running with its own count (for example 11 of 532), how many analyzers have started out of those enabled, and the address it is working on when it says one. Ghidra does not know in advance how many passes it will make, so there is no single percentage. A client that asks for progress notifications gets them every second.
 
 # Installation
 
