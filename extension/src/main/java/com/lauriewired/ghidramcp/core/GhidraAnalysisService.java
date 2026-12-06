@@ -78,7 +78,7 @@ public class GhidraAnalysisService {
 	}
 
 	@FunctionalInterface
-	private interface DecompiledAction<T> {
+	interface DecompiledAction<T> {
 		T apply(DecompileResults results);
 	}
 
@@ -927,11 +927,15 @@ public class GhidraAnalysisService {
 	 * whole operation is one transaction.
 	 */
 	public FunctionCreated createFunction(Program program, String address, String name,
-			boolean disassemble, TaskMonitor monitor) {
-		Address addr = parseAddress(program, address);
+			boolean disassemble, String mode, TaskMonitor monitor) {
+		Address given = parseAddress(program, address);
 		if (name != null && (name.isBlank() || SymbolUtilities.containsInvalidChars(name))) {
 			throw McpException.invalidParameter("Invalid function name: '" + name + "'");
 		}
+		// Without a mode the behavior is the historical one: no register context, no adjustment.
+		CodeOperations.ModeSetup setup = mode == null || mode.isBlank() ? null
+				: CodeOperations.prepareMode(program, CodeOperations.Mode.parse(mode), given);
+		Address addr = setup != null ? setup.address() : given;
 		FunctionManager fm = program.getFunctionManager();
 		Function existing = fm.getFunctionContaining(addr);
 		if (existing != null) {
@@ -939,6 +943,44 @@ public class GhidraAnalysisService {
 				(existing.getEntryPoint().equals(addr) ? "at " : "containing ") + addr + ": " +
 				existing.getName(true) + " @ " + existing.getEntryPoint());
 		}
+		Listing listing = program.getListing();
+		boolean needsDisassembly = checkDisassemblable(program, addr, disassemble);
+		return transactions.write(program, "Create function", () -> {
+			int created = 0;
+			if (needsDisassembly) {
+				DisassembleCommand dis = new DisassembleCommand(addr, null, true);
+				if (setup != null && setup.context() != null) {
+					dis.setInitialContext(setup.context());
+				}
+				boolean done = dis.applyTo(program, monitor);
+				if (!done || listing.getInstructionAt(addr) == null) {
+					String why = dis.getStatusMsg();
+					throw McpException.disassemblyFailed("Could not disassemble at " + addr +
+						(why != null && !why.isBlank() ? ": " + why : ": no valid instruction"));
+				}
+				created = count(listing.getInstructions(dis.getDisassembledAddressSet(), true));
+			}
+			CreateFunctionCmd cmd = new CreateFunctionCmd(null, addr, null, SourceType.USER_DEFINED);
+			if (!cmd.applyTo(program, monitor) || cmd.getFunction() == null) {
+				String why = cmd.getStatusMsg();
+				throw McpException.failed("Could not create a function at " + addr +
+					(why != null && !why.isBlank() ? ": " + why : ""));
+			}
+			Function f = cmd.getFunction();
+			if (name != null) {
+				f.setName(name, SourceType.USER_DEFINED);
+			}
+			return new FunctionCreated(info(f), created);
+		});
+	}
+
+	/**
+	 * Checks that code can be disassembled at an address that is in memory, and says whether it
+	 * must be (no instruction there yet). Throws NOT_FOUND without memory and DISASSEMBLY_FAILED
+	 * when the address is inside an instruction, disassembling is not allowed, or the memory is
+	 * uninitialized, not executable or defined as data.
+	 */
+	static boolean checkDisassemblable(Program program, Address addr, boolean disassemble) {
 		MemoryBlock block = program.getMemory().getBlock(addr);
 		if (block == null) {
 			throw McpException.notFound("No memory at " + addr);
@@ -967,30 +1009,7 @@ public class GhidraAnalysisService {
 					"Defined data exists at " + addr + "; it must be cleared before disassembling");
 			}
 		}
-		return transactions.write(program, "Create function", () -> {
-			int created = 0;
-			if (needsDisassembly) {
-				DisassembleCommand dis = new DisassembleCommand(addr, null, true);
-				boolean done = dis.applyTo(program, monitor);
-				if (!done || listing.getInstructionAt(addr) == null) {
-					String why = dis.getStatusMsg();
-					throw McpException.disassemblyFailed("Could not disassemble at " + addr +
-						(why != null && !why.isBlank() ? ": " + why : ": no valid instruction"));
-				}
-				created = count(listing.getInstructions(dis.getDisassembledAddressSet(), true));
-			}
-			CreateFunctionCmd cmd = new CreateFunctionCmd(null, addr, null, SourceType.USER_DEFINED);
-			if (!cmd.applyTo(program, monitor) || cmd.getFunction() == null) {
-				String why = cmd.getStatusMsg();
-				throw McpException.failed("Could not create a function at " + addr +
-					(why != null && !why.isBlank() ? ": " + why : ""));
-			}
-			Function f = cmd.getFunction();
-			if (name != null) {
-				f.setName(name, SourceType.USER_DEFINED);
-			}
-			return new FunctionCreated(info(f), created);
-		});
+		return needsDisassembly;
 	}
 
 	// ------------------------------------------------------------------------------------------
@@ -1061,7 +1080,7 @@ public class GhidraAnalysisService {
 		return functionByName(program, name);
 	}
 
-	private static <T> T withDecompiler(Program program, Function f, TaskMonitor monitor,
+	static <T> T withDecompiler(Program program, Function f, TaskMonitor monitor,
 			DecompiledAction<T> action) {
 		DecompInterface decomp = new DecompInterface();
 		try {
@@ -1083,7 +1102,7 @@ public class GhidraAnalysisService {
 		}
 	}
 
-	private static HighFunction highFunction(DecompileResults results) {
+	static HighFunction highFunction(DecompileResults results) {
 		HighFunction hf = results.getHighFunction();
 		if (hf == null || hf.getLocalSymbolMap() == null) {
 			throw McpException.decompileFailed("Decompiler produced no high function");
@@ -1217,28 +1236,36 @@ public class GhidraAnalysisService {
 		return new FunctionRef(f.getName(true), str(f.getEntryPoint()));
 	}
 
-	private static FunctionRef refOrNull(Function f) {
+	static FunctionRef refOrNull(Function f) {
 		return f != null ? ref(f) : null;
 	}
 
-	private static FunctionInfo info(Function f) {
+	static FunctionInfo info(Function f) {
 		return new FunctionInfo(f.getName(), str(f.getEntryPoint()),
 			f.getSignature().getPrototypeString(), f.getParentNamespace().getName(true),
 			str(f.getBody().getMinAddress()), str(f.getBody().getMaxAddress()),
 			f.getBody().getNumAddresses(), f.getCallingConventionName(), f.isThunk(),
-			f.isExternal());
+			f.isExternal(), f.hasNoReturn(), f.isInline(), tagNames(f));
 	}
 
-	private static String labelAt(Program program, Address addr) {
+	static String labelAt(Program program, Address addr) {
 		Symbol s = program.getSymbolTable().getPrimarySymbol(addr);
 		return s != null ? s.getName(true) : null;
 	}
 
-	private static String permissions(MemoryBlock b) {
+	static String permissions(MemoryBlock b) {
 		return (b.isRead() ? "r" : "-") + (b.isWrite() ? "w" : "-") + (b.isExecute() ? "x" : "-");
 	}
 
-	private static String hexBytes(Instruction ins) {
+	static List<String> tagNames(Function f) {
+		TreeSet<String> names = new TreeSet<>();
+		for (FunctionTag tag : f.getTags()) {
+			names.add(tag.getName());
+		}
+		return new ArrayList<>(names);
+	}
+
+	static String hexBytes(Instruction ins) {
 		try {
 			return hexString(ins.getBytes());
 		}
@@ -1338,11 +1365,11 @@ public class GhidraAnalysisService {
 		}
 	}
 
-	private static String str(Address addr) {
+	static String str(Address addr) {
 		return addr != null ? addr.toString() : null;
 	}
 
-	private static int count(Iterable<?> items) {
+	static int count(Iterable<?> items) {
 		int n = 0;
 		for (Object ignored : items) {
 			n++;
