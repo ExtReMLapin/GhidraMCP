@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from ghidra_mcp.backend import BackendError, GhidraBackend
@@ -36,6 +37,76 @@ that analysis and your renames/comments). Large binaries can take minutes to ana
 open_binary returns before the status is "ready", poll ghidra_status. Only one binary is open at a
 time; opening another one saves and closes the current one.
 """
+
+# Tool classification. Everything registered before the `if read_only` cut-off in create_server
+# is a read tool; everything after it is a write tool and is removed from --read-only sessions.
+# Annotations are hints for clients (permission prompts, parallel calls), not a security
+# boundary: --read-only is what actually removes the write tools.
+
+# Write tools that are not destructive hints by default: they add things and fail on conflict.
+# (destructive, idempotent) per write tool; anything not listed is (True, False).
+WRITE_HINTS: dict[str, tuple[bool, bool]] = {
+    "rename_function_by_address": (True, True),
+    "rename_function": (True, True),
+    "rename_data": (True, True),
+    "rename_variable": (True, True),
+    "set_function_prototype": (True, True),
+    "set_local_variable_type": (True, True),
+    "set_decompiler_comment": (True, True),
+    "set_disassembly_comment": (True, True),
+    "write_bytes": (True, True),
+    "create_function": (False, False),
+    "add_struct_field": (False, False),
+    "update_struct_field": (True, True),
+    "set_enum_value": (True, True),
+    "rename_data_type": (True, True),
+    "apply_data_type": (True, True),
+}
+
+# Read tools whose output can be large: let clients keep up to this many characters inline.
+LARGE_OUTPUT_TOOLS = {
+    "decompile_function",
+    "decompile_function_by_address",
+    "disassemble_function",
+    "disassemble_range",
+    "list_functions",
+    "list_strings",
+    "list_data_items",
+    "list_data_types",
+    "get_data_type",
+    "search_bytes",
+}
+MAX_RESULT_SIZE_CHARS = 200_000
+
+
+def _title(name: str) -> str:
+    words = name.replace("_", " ")
+    return words[:1].upper() + words[1:]
+
+
+def _register(
+    mcp: FastMCP,
+    fn,
+    *,
+    read_only: bool,
+    destructive: bool = True,
+    idempotent: bool = False,
+):
+    """Registers `fn` as a tool with a title, ToolAnnotations and, for big outputs, _meta."""
+    if read_only:
+        annotations = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+    else:
+        annotations = ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=destructive,
+            idempotentHint=idempotent,
+            openWorldHint=False,
+        )
+    meta = None
+    if fn.__name__ in LARGE_OUTPUT_TOOLS:
+        meta = {"anthropic/maxResultSizeChars": MAX_RESULT_SIZE_CHARS}
+    return mcp.tool(title=_title(fn.__name__), annotations=annotations, meta=meta)(fn)
+
 
 Result = dict[str, Any]
 
@@ -99,6 +170,15 @@ def create_server(
             roots = ", ".join(str(root) for root in headless.open_roots)
             instructions += f"open_binary only accepts files below: {roots}\n"
     mcp = FastMCP("ghidra-mcp", instructions=instructions, host=host, port=port)
+
+    def read_tool(fn):
+        return _register(mcp, fn, read_only=True)
+
+    def write_tool(fn):
+        destructive, idempotent = WRITE_HINTS.get(fn.__name__, (True, False))
+        return _register(
+            mcp, fn, read_only=False, destructive=destructive, idempotent=idempotent
+        )
     gui_context = capabilities is None or CAP_GUI_CONTEXT in capabilities
 
     def call(method: str, endpoint: str, **params: Any) -> Any:
@@ -118,7 +198,7 @@ def create_server(
 
     # ---- Program ---------------------------------------------------------------------------
 
-    @mcp.tool()
+    @read_tool
     def get_program_info() -> Result:
         """Identify the target program: name, format, language/architecture, compiler spec,
         image base, address range, size, entry points, and hashes."""
@@ -126,56 +206,56 @@ def create_server(
 
     # ---- Listings --------------------------------------------------------------------------
 
-    @mcp.tool()
+    @read_tool
     def list_functions(offset: int = 0, limit: int = 100, filter: str | None = None) -> Result:
         """List functions (name and entry address), optionally filtered by a case-insensitive
         substring of the name."""
         return get("functions", offset=offset, limit=limit, filter=filter)
 
-    @mcp.tool()
+    @read_tool
     def list_methods(offset: int = 0, limit: int = 100) -> list[str]:
         """Deprecated: use list_functions. Lists function names only."""
         page = get("functions", offset=offset, limit=limit)
         return [f["name"] for f in page["items"]]
 
-    @mcp.tool()
+    @read_tool
     def search_functions_by_name(query: str, offset: int = 0, limit: int = 100) -> Result:
         """Search for functions whose name contains the given substring (case-insensitive)."""
         if not query:
             raise ToolError("[MISSING_PARAMETER] query is required")
         return get("functions", offset=offset, limit=limit, filter=query)
 
-    @mcp.tool()
+    @read_tool
     def list_classes(offset: int = 0, limit: int = 100) -> Result:
         """List class namespaces (fully qualified names)."""
         return get("classes", offset=offset, limit=limit)
 
-    @mcp.tool()
+    @read_tool
     def list_namespaces(offset: int = 0, limit: int = 100) -> Result:
         """List all non-global namespaces (fully qualified names)."""
         return get("namespaces", offset=offset, limit=limit)
 
-    @mcp.tool()
+    @read_tool
     def list_segments(offset: int = 0, limit: int = 100) -> Result:
         """List memory blocks with address range, size, and permissions."""
         return get("segments", offset=offset, limit=limit)
 
-    @mcp.tool()
+    @read_tool
     def list_imports(offset: int = 0, limit: int = 100) -> Result:
         """List imported (external) symbols and their libraries."""
         return get("imports", offset=offset, limit=limit)
 
-    @mcp.tool()
+    @read_tool
     def list_exports(offset: int = 0, limit: int = 100) -> Result:
         """List exported symbols / entry points."""
         return get("exports", offset=offset, limit=limit)
 
-    @mcp.tool()
+    @read_tool
     def list_data_items(offset: int = 0, limit: int = 100) -> Result:
         """List defined data with address, label, type, and value."""
         return get("data", offset=offset, limit=limit)
 
-    @mcp.tool()
+    @read_tool
     def list_strings(offset: int = 0, limit: int = 200, filter: str | None = None) -> Result:
         """List defined strings with their addresses, optionally filtered by a case-insensitive
         substring of the content."""
@@ -183,7 +263,7 @@ def create_server(
 
     # ---- Functions -------------------------------------------------------------------------
 
-    @mcp.tool()
+    @read_tool
     def get_function_by_address(address: str) -> Result:
         """Get the function at or containing an address: name, signature, body range,
         calling convention."""
@@ -191,34 +271,34 @@ def create_server(
 
     if gui_context:
 
-        @mcp.tool()
+        @read_tool
         def get_current_address() -> Result:
             """Get the address currently selected in the Ghidra GUI listing."""
             return get("current_address")
 
-        @mcp.tool()
+        @read_tool
         def get_current_function() -> Result:
             """Get the function containing the address currently selected in the Ghidra GUI."""
             return get("current_function")
 
-    @mcp.tool()
+    @read_tool
     def decompile_function(name: str) -> Result:
         """Decompile a function by name and return C pseudocode. Fails if the name is ambiguous;
         use decompile_function_by_address in that case."""
         return get("decompile", name=name)
 
-    @mcp.tool()
+    @read_tool
     def decompile_function_by_address(address: str) -> Result:
         """Decompile the function at or containing an address and return C pseudocode."""
         return get("decompile_function", address=address)
 
-    @mcp.tool()
+    @read_tool
     def disassemble_function(address: str, offset: int = 0, limit: int = 500) -> Result:
         """Disassemble the instructions in a function's body (address, bytes, instruction,
         end-of-line comment)."""
         return get("disassemble_function", address=address, offset=offset, limit=limit)
 
-    @mcp.tool()
+    @read_tool
     def disassemble_range(
         start: str,
         end: str | None = None,
@@ -243,17 +323,17 @@ def create_server(
 
     # ---- References ------------------------------------------------------------------------
 
-    @mcp.tool()
+    @read_tool
     def get_xrefs_to(address: str, offset: int = 0, limit: int = 100) -> Result:
         """List references to an address, with the function each reference comes from."""
         return get("xrefs_to", address=address, offset=offset, limit=limit)
 
-    @mcp.tool()
+    @read_tool
     def get_xrefs_from(address: str, offset: int = 0, limit: int = 100) -> Result:
         """List references from a single instruction or data address."""
         return get("xrefs_from", address=address, offset=offset, limit=limit)
 
-    @mcp.tool()
+    @read_tool
     def get_function_xrefs(
         name: str | None = None, address: str | None = None, offset: int = 0, limit: int = 100
     ) -> Result:
@@ -262,7 +342,7 @@ def create_server(
             raise ToolError("[MISSING_PARAMETER] name or address is required")
         return get("function_xrefs", name=name, address=address, offset=offset, limit=limit)
 
-    @mcp.tool()
+    @read_tool
     def get_function_calls(
         address: str,
         direction: Literal["both", "callers", "callees"] = "both",
@@ -278,20 +358,20 @@ def create_server(
 
     # ---- Memory ----------------------------------------------------------------------------
 
-    @mcp.tool()
+    @read_tool
     def read_memory(address: str, length: int = 64) -> Result:
         """Read up to 4096 bytes of program memory as hex and ASCII. Unmapped or uninitialized
         bytes are shown as '??' and listed in `gaps`."""
         return get("read_memory", address=address, length=length)
 
-    @mcp.tool()
+    @read_tool
     def get_bytes(address: str, length: int = 64) -> Result:
         """Read up to 4096 bytes of program memory as compact hex ("48 8b 05 ..."), without the
         ASCII column of read_memory. Unmapped or uninitialized bytes are shown as '??' and listed
         in `gaps`. The result's `bytes` can be passed as `expected` to write_bytes."""
         return get("get_bytes", address=address, length=length)
 
-    @mcp.tool()
+    @read_tool
     def search_bytes(
         pattern: str,
         start: str | None = None,
@@ -311,7 +391,7 @@ def create_server(
 
     # ---- Data types (read-only part) -------------------------------------------------------
 
-    @mcp.tool()
+    @read_tool
     def list_data_types(
         filter: str | None = None,
         category: str | None = None,
@@ -326,14 +406,14 @@ def create_server(
         return get("data_types", filter=filter, category=category, kind=kind, offset=offset,
                    limit=limit)
 
-    @mcp.tool()
+    @read_tool
     def get_data_type(name: str) -> Result:
         """Get a data type's full definition: fields with offsets for structs and unions, values
         for enums, the base type of typedefs, and a C declaration. `name` may be a C type name or
         a full path such as "/ghidra-mcp/foo"."""
         return get("data_type", name=name)
 
-    @mcp.tool()
+    @read_tool
     def list_data_type_categories(offset: int = 0, limit: int = 200) -> Result:
         """List data type category paths."""
         return get("data_type_categories", offset=offset, limit=limit)
@@ -344,25 +424,25 @@ def create_server(
 
     # ---- Modifications ---------------------------------------------------------------------
 
-    @mcp.tool()
+    @write_tool
     def rename_function_by_address(function_address: str, new_name: str) -> Result:
         """Rename the function at or containing an address."""
         return post(
             "rename_function_by_address", function_address=function_address, new_name=new_name
         )
 
-    @mcp.tool()
+    @write_tool
     def rename_function(old_name: str, new_name: str) -> Result:
         """Rename a function by its current name. Fails if the name is ambiguous; prefer
         rename_function_by_address."""
         return post("rename_function", old_name=old_name, new_name=new_name)
 
-    @mcp.tool()
+    @write_tool
     def rename_data(address: str, new_name: str) -> Result:
         """Rename the label of defined data (or an existing symbol) at an address."""
         return post("rename_data", address=address, new_name=new_name)
 
-    @mcp.tool()
+    @write_tool
     def rename_variable(
         old_name: str,
         new_name: str,
@@ -381,12 +461,12 @@ def create_server(
             new_name=new_name,
         )
 
-    @mcp.tool()
+    @write_tool
     def set_function_prototype(function_address: str, prototype: str) -> Result:
         """Set a function's signature from a C prototype, e.g. "int foo(char *buf, int len)"."""
         return post("set_function_prototype", function_address=function_address, prototype=prototype)
 
-    @mcp.tool()
+    @write_tool
     def set_local_variable_type(function_address: str, variable_name: str, new_type: str) -> Result:
         """Set the data type of a decompiler variable, e.g. "char *", "DWORD", "MY_STRUCT *"."""
         return post(
@@ -396,19 +476,19 @@ def create_server(
             new_type=new_type,
         )
 
-    @mcp.tool()
+    @write_tool
     def set_decompiler_comment(address: str, comment: str) -> Result:
         """Set the pre-comment at an address (shown in the decompiler). An empty comment clears
         it."""
         return post("set_decompiler_comment", address=address, comment=comment)
 
-    @mcp.tool()
+    @write_tool
     def set_disassembly_comment(address: str, comment: str) -> Result:
         """Set the end-of-line comment at an address (shown in the disassembly). An empty comment
         clears it."""
         return post("set_disassembly_comment", address=address, comment=comment)
 
-    @mcp.tool()
+    @write_tool
     def write_bytes(address: str, bytes: str, expected: str | None = None) -> Result:
         """Patch program memory: write hex bytes such as "90 90 c3" (1 to 1024 bytes, no ??) at an
         address of the Ghidra database; nothing is changed in a running process. Only initialized,
@@ -425,7 +505,7 @@ def create_server(
             _check_hex(expected, "expected", wildcards=False)
         return post("write_bytes", address=address, bytes=bytes, expected=expected)
 
-    @mcp.tool()
+    @write_tool
     def create_function(
         address: str, name: str | None = None, disassemble: bool = True
     ) -> Result:
@@ -441,7 +521,7 @@ def create_server(
 
     # ---- Data types (modifications) --------------------------------------------------------
 
-    @mcp.tool()
+    @write_tool
     def define_c_types(
         source: str, category: str | None = None, on_conflict: OnConflict = "error"
     ) -> Result:
@@ -452,7 +532,7 @@ def create_server(
         decides what happens when a type of the same name already exists there."""
         return post("define_c_types", source=source, category=category, on_conflict=on_conflict)
 
-    @mcp.tool()
+    @write_tool
     def create_struct(
         name: str,
         fields: list[StructField] | None = None,
@@ -478,7 +558,7 @@ def create_server(
             on_conflict=on_conflict,
         )
 
-    @mcp.tool()
+    @write_tool
     def create_union(
         name: str,
         fields: list[StructField],
@@ -496,7 +576,7 @@ def create_server(
             on_conflict=on_conflict,
         )
 
-    @mcp.tool()
+    @write_tool
     def create_enum(
         name: str,
         values: dict[str, int],
@@ -517,7 +597,7 @@ def create_server(
             on_conflict=on_conflict,
         )
 
-    @mcp.tool()
+    @write_tool
     def create_typedef(
         name: str, base_type: str, category: str | None = None, on_conflict: OnConflict = "error"
     ) -> Result:
@@ -525,7 +605,7 @@ def create_server(
         return post("create_typedef", name=name, base_type=base_type, category=category,
                     on_conflict=on_conflict)
 
-    @mcp.tool()
+    @write_tool
     def create_function_definition(
         prototype: str, category: str | None = None, on_conflict: OnConflict = "error"
     ) -> Result:
@@ -534,7 +614,7 @@ def create_server(
         return post("create_function_definition", prototype=prototype, category=category,
                     on_conflict=on_conflict)
 
-    @mcp.tool()
+    @write_tool
     def add_struct_field(name: str, field: StructField) -> Result:
         """Add a field to an existing struct or union. In a non-packed struct, a field with an
         offset replaces undefined bytes there (growing the struct if needed); without an offset it
@@ -543,7 +623,7 @@ def create_server(
             "add_struct_field", name=name, field=json.dumps(field.model_dump(exclude_none=True))
         )
 
-    @mcp.tool()
+    @write_tool
     def update_struct_field(
         name: str,
         field_name: str | None = None,
@@ -567,7 +647,7 @@ def create_server(
             comment=comment,
         )
 
-    @mcp.tool()
+    @write_tool
     def delete_struct_field(
         name: str, field_name: str | None = None, offset: int | None = None
     ) -> Result:
@@ -578,7 +658,7 @@ def create_server(
             raise ToolError("[MISSING_PARAMETER] field_name or offset is required")
         return post("delete_struct_field", name=name, field_name=field_name, offset=offset)
 
-    @mcp.tool()
+    @write_tool
     def set_enum_value(
         name: str, value_name: str, value: int, comment: str | None = None
     ) -> Result:
@@ -586,22 +666,22 @@ def create_server(
         return post("set_enum_value", name=name, value_name=value_name, value=value,
                     comment=comment)
 
-    @mcp.tool()
+    @write_tool
     def delete_enum_value(name: str, value_name: str) -> Result:
         """Remove a value from an enum."""
         return post("delete_enum_value", name=name, value_name=value_name)
 
-    @mcp.tool()
+    @write_tool
     def rename_data_type(name: str, new_name: str) -> Result:
         """Rename a data type. Uses of it are updated."""
         return post("rename_data_type", name=name, new_name=new_name)
 
-    @mcp.tool()
+    @write_tool
     def delete_data_type(name: str) -> Result:
         """Delete a data type. Data, variables, and fields that used it become undefined."""
         return post("delete_data_type", name=name)
 
-    @mcp.tool()
+    @write_tool
     def apply_data_type(address: str, type: str, clear_existing: bool = False) -> Result:
         """Define data of a type at an address, e.g. lay a struct over a global or vtable. Fails
         if other data is in the way unless clear_existing is true."""
@@ -636,7 +716,6 @@ def _register_headless_tools(mcp: FastMCP, backend, session, read_only: bool) ->
 
     if session.dynamic:
 
-        @mcp.tool()
         def open_binary(
             path: str,
             analyze: bool = True,
@@ -660,7 +739,9 @@ def _register_headless_tools(mcp: FastMCP, backend, session, read_only: bool) ->
             session.request_open(session.options_for(binary, analyze, language, compiler))
             return wait_for(wait_seconds)
 
-    @mcp.tool()
+        # Writes project files and replaces the open program, but destroys nothing.
+        _register(mcp, open_binary, read_only=False, destructive=False, idempotent=True)
+
     def ghidra_status(wait_seconds: float = 0) -> Result:
         """Which binary is open and whether it is ready ("no program", "queued", "opening project",
         "importing", "analyzing", "ready" or "failed"). Optionally waits up to wait_seconds for
@@ -669,9 +750,10 @@ def _register_headless_tools(mcp: FastMCP, backend, session, read_only: bool) ->
             return wait_for(wait_seconds)
         return session.describe()
 
+    _register(mcp, ghidra_status, read_only=True)
+
     if not read_only:
 
-        @mcp.tool()
         def save_program() -> Result:
             """Save the open program (renames, comments, types) to its Ghidra project now.
             Changes are also saved automatically when another binary is opened or the server
@@ -687,3 +769,5 @@ def _register_headless_tools(mcp: FastMCP, backend, session, read_only: bool) ->
                 raise ToolError(str(e)) from e
             except concurrent.futures.TimeoutError as e:
                 raise ToolError("Ghidra is busy; the save did not start within 120 s") from e
+
+        _register(mcp, save_program, read_only=False, destructive=False, idempotent=True)
