@@ -17,6 +17,7 @@ from ghidra_mcp.backend import (
     GhidraBackend,
 )
 from ghidra_mcp.server import create_server
+from ghidra_mcp.setup import ConfigError, load_cli_config
 
 logger = logging.getLogger("ghidra_mcp")
 
@@ -24,7 +25,13 @@ TRANSPORTS = ["stdio", "streamable-http", "sse"]
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="ghidra-mcp", description="MCP server for Ghidra")
+    parser = argparse.ArgumentParser(
+        prog="ghidra-mcp",
+        description="MCP server for Ghidra",
+        epilog="Setup helper: 'ghidra-mcp setup check' lists what headless mode needs and what "
+        "would be installed (read-only); 'ghidra-mcp setup install --yes' installs it; "
+        "'ghidra-mcp setup status' shows the saved configuration. See 'ghidra-mcp setup -h'.",
+    )
     parser.add_argument(
         "--ghidra-server",
         default=DEFAULT_GHIDRA_SERVER,
@@ -115,12 +122,26 @@ def build_parser() -> argparse.ArgumentParser:
     headless.add_argument(
         "--ghidra-install-dir",
         type=Path,
-        help="Ghidra installation (default: $GHIDRA_INSTALL_DIR or the last-run install)",
+        help="Ghidra installation (default: $GHIDRA_INSTALL_DIR, then the config file, then "
+        "the last-run install)",
     )
     headless.add_argument(
         "--extension-jar",
         type=Path,
-        help="GhidraMCP.jar to use instead of the extension installed in Ghidra",
+        help="GhidraMCP.jar to use instead of the extension installed in Ghidra (default: "
+        "$GHIDRA_MCP_EXTENSION_JAR, then the config file)",
+    )
+    headless.add_argument(
+        "--config",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="JSON file written by 'ghidra-mcp setup install' (default: ~/.ghidra-mcp/config.json, "
+        "used when it exists). Its ghidra_install_dir, extension_jar, projects_root and "
+        "open_roots are defaults that the options above override; its java_home is set as "
+        "JAVA_HOME for this process before the JVM starts. An explicit --config that is missing "
+        "or unreadable is an error",
     )
     headless.add_argument("--language", help="Ghidra language ID, e.g. x86:LE:64:default")
     headless.add_argument("--compiler", help="Ghidra compiler spec ID, e.g. gcc")
@@ -133,7 +154,42 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def apply_config(args: argparse.Namespace) -> None:
+    """Fills option defaults from the config file; command-line options and the existing
+    environment variables for the install dir and extension jar take precedence. JAVA_HOME from
+    the file is set for this process only, before any JVM exists."""
+    try:
+        config = load_cli_config(args.config)
+    except ConfigError as e:
+        logger.error("%s", e)
+        sys.exit(1)
+    if not config:
+        return
+    if args.ghidra_install_dir is None and config.get("ghidra_install_dir"):
+        if not os.environ.get("GHIDRA_INSTALL_DIR"):
+            args.ghidra_install_dir = Path(config["ghidra_install_dir"])
+    if args.extension_jar is None and config.get("extension_jar"):
+        if not os.environ.get("GHIDRA_MCP_EXTENSION_JAR"):
+            args.extension_jar = Path(config["extension_jar"])
+    if args.projects_root is None and config.get("projects_root"):
+        args.projects_root = Path(config["projects_root"])
+    if not args.open_root and config.get("open_roots"):
+        args.open_root = [Path(root) for root in config["open_roots"]]
+    java_home = config.get("java_home")
+    if java_home:
+        if Path(java_home).is_dir():
+            os.environ["JAVA_HOME"] = java_home
+        else:
+            logger.warning("java_home from the config file does not exist: %s", java_home)
+
+
 def main(argv: list[str] | None = None) -> None:
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] == "setup":
+        from ghidra_mcp.setup import run_setup
+
+        sys.exit(run_setup(argv[1:]))
     parser = build_parser()
     args = parser.parse_args(argv)
     # stdout carries the MCP stdio stream, so logs must go to stderr.
@@ -143,6 +199,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.transport == "sse":
         logger.warning("The 'sse' transport is deprecated; use 'streamable-http'.")
 
+    if args.headless or args.config is not None:
+        apply_config(args)
     if args.headless:
         run_headless(args)
     else:
