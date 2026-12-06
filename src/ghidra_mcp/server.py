@@ -16,6 +16,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field, StrictInt
 
+from ghidra_mcp import tools_re2
 from ghidra_mcp.backend import BackendError, GhidraBackend
 from ghidra_mcp.schemas import output_schema_for
 
@@ -105,6 +106,10 @@ EMU_MAX_REGISTERS = 64
 EMU_MAX_READ_REGISTERS = 128
 EMU_MAX_STOP_ADDRESSES = 16
 EMU_MAX_TIMEOUT = 60
+
+# The second batch of reverse-engineering tools lives in tools_re2.py.
+WRITE_HINTS.update(tools_re2.WRITE_HINTS)
+LARGE_OUTPUT_TOOLS.update(tools_re2.LARGE_OUTPUT_TOOLS)
 
 
 def _title(name: str) -> str:
@@ -756,6 +761,8 @@ def create_server(
         """List data type category paths."""
         return get("data_type_categories", offset=offset, limit=limit)
 
+    tools_re2.register_read_tools(read_tool, get)
+
     # Unknown/hidden tool names are rejected by FastMCP before any backend request.
     if read_only:
         return mcp
@@ -1137,6 +1144,8 @@ def create_server(
         """Define data of a type at an address, e.g. lay a struct over a global or vtable. Fails
         if other data is in the way unless clear_existing is true."""
         return post("apply_data_type", address=address, type=type, clear_existing=clear_existing)
+
+    tools_re2.register_write_tools(write_tool, post)
 
     return mcp
 

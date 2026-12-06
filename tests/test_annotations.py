@@ -157,3 +157,64 @@ def test_every_new_tool_documents_itself(writable):
 def test_big_new_outputs_raise_the_client_result_size_limit(writable):
     for name in ("get_call_graph", "list_symbols"):
         assert writable[name].meta["anthropic/maxResultSizeChars"] == MAX_RESULT_SIZE_CHARS
+
+
+# ---- second batch of reverse-engineering tools (tools_re2.py) -----------------------------------
+
+RE2_READ_TOOLS = ("undo_status", "search_instructions", "get_pcode", "list_bookmarks",
+                  "list_equates", "list_relocations", "list_entry_points")
+# (destructive, idempotent) of the write tools of the second batch.
+RE2_WRITE_HINTS = {
+    "undo": (True, False),
+    "redo": (True, False),
+    "create_memory_block": (False, False),
+    "set_block_permissions": (True, True),
+    "set_image_base": (True, True),
+    "set_bookmark": (True, True),
+    "delete_bookmark": (True, False),
+    "set_equate": (True, True),
+    "clear_equate": (True, False),
+    "assemble_at": (True, True),
+    "reanalyze": (True, True),
+}
+
+
+def test_second_batch_read_tools_are_read_only_and_survive_read_only_mode(writable, readonly):
+    for name in RE2_READ_TOOLS:
+        assert name in readonly, name
+        assert writable[name].annotations.readOnlyHint is True, name
+        assert writable[name].title, name
+
+
+def test_second_batch_write_tools_hints_and_removal_by_read_only(writable, readonly):
+    for name, (destructive, idempotent) in RE2_WRITE_HINTS.items():
+        assert name not in readonly, name
+        ann = writable[name].annotations
+        assert ann.readOnlyHint is False, name
+        assert ann.openWorldHint is False, name
+        assert (ann.destructiveHint, ann.idempotentHint) == (destructive, idempotent), name
+
+
+def test_second_batch_hints_are_the_ones_the_server_uses():
+    for name, hints in RE2_WRITE_HINTS.items():
+        assert WRITE_HINTS[name] == hints, name
+
+
+def test_second_batch_titles_and_documentation(writable):
+    assert writable["undo_status"].title == "Undo status"
+    assert writable["create_memory_block"].title == "Create memory block"
+    assert writable["assemble_at"].title == "Assemble at"
+    assert writable["get_pcode"].title == "Get pcode"
+    for name in (*RE2_READ_TOOLS, *RE2_WRITE_HINTS):
+        assert len(writable[name].description) > 80, name
+
+
+def test_second_batch_undo_documents_the_shared_gui_stack(writable):
+    for name in ("undo", "redo", "undo_status"):
+        assert "GUI" in writable[name].description, name
+
+
+def test_second_batch_large_outputs_raise_the_client_result_size_limit(writable):
+    for name in ("search_instructions", "get_pcode", "list_relocations", "list_bookmarks"):
+        assert name in LARGE_OUTPUT_TOOLS
+        assert writable[name].meta["anthropic/maxResultSizeChars"] == MAX_RESULT_SIZE_CHARS

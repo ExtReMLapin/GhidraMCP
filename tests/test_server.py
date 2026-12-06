@@ -84,6 +84,11 @@ RE_READ_TOOLS = {
     "get_comments", "list_symbols", "get_call_graph", "get_function_variables",
     "list_jump_tables",
 }
+# Second batch (see test_tools_re2.py); only the write tools matter to the read-only policy here.
+RE2_WRITE_TOOLS = {
+    "undo", "redo", "create_memory_block", "set_block_permissions", "set_image_base",
+    "set_bookmark", "delete_bookmark", "set_equate", "clear_equate", "assemble_at", "reanalyze",
+}
 DATA_TYPE_READ_TOOLS = {"list_data_types", "get_data_type", "list_data_type_categories"}
 DATA_TYPE_WRITE_TOOLS = {
     "define_c_types", "create_struct", "create_union", "create_enum", "create_typedef",
@@ -99,7 +104,8 @@ def test_read_only_hides_only_modification_tools(capabilities):
     writable = tool_names(create_server(backend, capabilities=capabilities))
     readonly = tool_names(create_server(backend, capabilities=capabilities, read_only=True))
     assert writable - readonly == (
-        {name for name, _ in WRITE_CALLS} | DATA_TYPE_WRITE_TOOLS | CODE_WRITE_TOOLS | RE_WRITE_TOOLS
+        {name for name, _ in WRITE_CALLS} | DATA_TYPE_WRITE_TOOLS | CODE_WRITE_TOOLS | RE_WRITE_TOOLS |
+        RE2_WRITE_TOOLS
     )
     assert DATA_TYPE_READ_TOOLS <= readonly
     assert RE_READ_TOOLS <= readonly
