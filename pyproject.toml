@@ -28,7 +28,9 @@ headless = ["pyghidra>=3.1"]
 ghidra-mcp = "ghidra_mcp.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/LaurieWired/GhidraMCP"
+Homepage = "https://github.com/ExtReMLapin/GhidraMCP"
+Issues = "https://github.com/ExtReMLapin/GhidraMCP/issues"
+Upstream = "https://github.com/LaurieWired/GhidraMCP"
 
 [dependency-groups]
 dev = ["pytest>=8"]
