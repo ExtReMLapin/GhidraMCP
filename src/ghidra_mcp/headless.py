@@ -27,6 +27,15 @@ class HeadlessError(RuntimeError):
     pass
 
 
+def file_digest(path: Path, length: int = 12) -> str:
+    """Short SHA-256 of a file's content, used to key its persistent project."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()[:length]
+
+
 @dataclass
 class HeadlessOptions:
     binary: Path | None
@@ -76,6 +85,8 @@ class HeadlessSession:
         self._closing = threading.Event()
         self._jobs: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
+        # Set when a load was abandoned: the half-analyzed program must not be saved.
+        self._discard_changes = False
         self._generation = 0  # bumped by every open request
         self._load_generation = 0  # generation of the program being loaded/served
 
@@ -128,12 +139,15 @@ class HeadlessSession:
         language: str | None = None,
         compiler: str | None = None,
     ) -> HeadlessOptions:
-        """Options for opening `binary` in its own project under projects_root."""
-        digest = hashlib.sha1(str(binary).lower().encode("utf-8")).hexdigest()[:8]
+        """Options for opening `binary` in its own project under projects_root.
+
+        The project is keyed by the file's content, so a modified file at the same path is
+        analyzed afresh instead of reusing a stale analysis (and an unchanged file that was
+        moved keeps its analysis)."""
         return HeadlessOptions(
             binary=binary,
             project_dir=self.projects_root,
-            project_name=f"{binary.stem}_{digest}",
+            project_name=f"{binary.stem}_{file_digest(binary)}",
             analyze=analyze,
             save=self.options.save,
             ghidra_install_dir=self.options.ghidra_install_dir,
@@ -213,6 +227,7 @@ class HeadlessSession:
         except Exception as e:
             if self._superseded():
                 logger.info("Loading %s was abandoned", self.options.binary)
+                self._discard_changes = True
                 return
             logger.exception("Loading %s failed", self.options.binary)
             self.backend.set_failed(f"{e.__class__.__name__}: {e}")
@@ -222,7 +237,7 @@ class HeadlessSession:
             if self._server is not None:
                 self._server.stop()
             if self._program is not None:
-                if self._should_save() and self._program.isChanged():
+                if self._should_save() and not self._discard_changes and self._program.isChanged():
                     logger.info("Saving %s", self._program.getName())
                     self._program.save("ghidra-mcp headless session", self._task_monitor())
                 elif self._program.isChanged():
@@ -233,6 +248,7 @@ class HeadlessSession:
         finally:
             self._server = self._program = self._consumer = self._project = None
             self._project_dir = None
+            self._discard_changes = False
             if self._temp_dir is not None:
                 shutil.rmtree(self._temp_dir, ignore_errors=True)
                 self._temp_dir = None
@@ -359,11 +375,17 @@ class HeadlessSession:
             self.backend.status = "analyzing"
             logger.info("Analyzing %s (this can take a while)", self._program.getName())
             self._monitor = TaskMonitorAdapter(True)
-            pyghidra.analyze(self._program, self._monitor)
-            self._monitor = None
+            try:
+                pyghidra.analyze(self._program, self._monitor)
+            finally:
+                self._monitor = None
             # pyghidra.analyze cancels its monitor on completion, so check our own flags.
             if self._superseded():
                 raise HeadlessError("Analysis was interrupted")
+            if self._should_save() and self._program.isChanged():
+                # Keep the analysis even if the MCP client kills this process later.
+                logger.info("Saving the analysis of %s", self._program.getName())
+                self._program.save("ghidra-mcp analysis", self._task_monitor())
 
     def _serve(self) -> None:
         import jpype
