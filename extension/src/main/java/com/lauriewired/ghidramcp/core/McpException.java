@@ -64,6 +64,10 @@ public class McpException extends RuntimeException {
 		return new McpException("UNSUPPORTED", 501, message);
 	}
 
+	public static McpException disassemblyFailed(String message) {
+		return new McpException("DISASSEMBLY_FAILED", 422, message);
+	}
+
 	public static McpException decompileFailed(String message) {
 		return new McpException("DECOMPILE_FAILED", 500, message);
 	}
