@@ -117,6 +117,8 @@ public final class BackendHttpServer {
 		get("/decompile_function", (q, p) -> service.decompileByAddress(p, q.required("address"), monitor));
 		get("/disassemble_function", (q, p) -> service.disassemble(p, q.required("address"), q.offset(), q.limit(500)));
 
+		get("/disassemble_range", (q, p) -> service.disassembleRange(p, q.required("start"), q.optional("end"), q.optionalInt("length"), q.offset(), q.limit(500)));
+
 		get("/xrefs_to", (q, p) -> service.getXrefsTo(p, q.required("address"), q.offset(), q.limit(100)));
 		get("/xrefs_from", (q, p) -> service.getXrefsFrom(p, q.required("address"), q.offset(), q.limit(100)));
 		get("/function_xrefs", (q, p) -> service.getFunctionXrefs(p, q.optional("name"), q.optional("address"), q.offset(), q.limit(100)));
@@ -134,6 +136,7 @@ public final class BackendHttpServer {
 		post("/set_disassembly_comment", (q, p) -> service.setComment(p, q.required("address"), q.present("comment"), CommentType.EOL));
 		post("/set_function_prototype", (q, p) -> service.setFunctionPrototype(p, q.required("function_address"), q.required("prototype"), provider.getDataTypeService(), monitor));
 		post("/set_local_variable_type", (q, p) -> service.setLocalVariableType(p, q.required("function_address"), q.required("variable_name"), q.required("new_type"), monitor));
+		post("/create_function", (q, p) -> service.createFunction(p, q.required("address"), q.optional("name"), q.bool("disassemble", true), monitor));
 
 		get("/data_types", (q, p) -> dataTypes.listDataTypes(p, q.optional("filter"), q.optional("category"), q.optional("kind"), q.offset(), q.limit(100)));
 		get("/data_type", (q, p) -> dataTypes.getDataType(p, q.required("name")));

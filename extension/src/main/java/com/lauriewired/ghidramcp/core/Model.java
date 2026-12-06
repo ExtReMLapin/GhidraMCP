@@ -46,6 +46,18 @@ public final class Model {
 			String comment) {
 	}
 
+	/**
+	 * One code unit of a range listing. {@code kind} is "instruction", "data" (defined data) or
+	 * "undefined" (bytes that are not code or data yet; consecutive bytes share a line, up to 16).
+	 * {@code bytes} is lowercase hex without spaces, "??" for unreadable bytes.
+	 */
+	public record CodeLine(String address, String kind, int length, String bytes,
+			String instruction, String comment) {
+	}
+
+	public record FunctionCreated(FunctionInfo function, int instructionsCreated) {
+	}
+
 	public record XrefTo(String from, String type, FunctionRef fromFunction) {
 	}
 

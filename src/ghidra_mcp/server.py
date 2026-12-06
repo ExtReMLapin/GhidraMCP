@@ -218,6 +218,29 @@ def create_server(
         end-of-line comment)."""
         return get("disassemble_function", address=address, offset=offset, limit=limit)
 
+    @mcp.tool()
+    def disassemble_range(
+        start: str,
+        end: str | None = None,
+        length: int | None = None,
+        offset: int = 0,
+        limit: int = 500,
+    ) -> Result:
+        """List the code units of an address range [start, end) or [start, start + length),
+        inside a function or not (give exactly one of end and length; at most 65536 bytes). Use
+        it instead of disassemble_function for code the analysis missed (padding, data in code,
+        a routine without a function) and to check what lies between functions. Each line has
+        address, kind, length, bytes (hex), instruction text and the end-of-line comment: kind
+        "instruction" or "data" for what exists already, "undefined" for bytes that are neither
+        (up to 16 consecutive bytes per line, instruction "??"). A unit that contains `start`
+        is listed from its own first byte; addresses without memory are skipped. It never
+        changes the program. To turn undefined code into a function, call create_function."""
+        if (end is None) == (length is None):
+            raise ToolError("[INVALID_PARAMETER] give exactly one of end or length")
+        return get(
+            "disassemble_range", start=start, end=end, length=length, offset=offset, limit=limit
+        )
+
     # ---- References ------------------------------------------------------------------------
 
     @mcp.tool()
@@ -401,6 +424,20 @@ def create_server(
         if expected:
             _check_hex(expected, "expected", wildcards=False)
         return post("write_bytes", address=address, bytes=bytes, expected=expected)
+
+    @mcp.tool()
+    def create_function(
+        address: str, name: str | None = None, disassemble: bool = True
+    ) -> Result:
+        """Create a function at an address, for code that automatic analysis missed (typical in
+        raw firmware). If there is no instruction there yet and disassemble is true, it
+        disassembles from the address first (the memory must be executable); the body follows
+        the control flow. `name` is optional (default FUN_<address>). Fails with NAME_CONFLICT
+        if a function already contains the address and with DISASSEMBLY_FAILED if the bytes
+        cannot be decoded as code. It does not re-run auto-analysis. Returns the new function
+        (same fields as get_function_by_address) and instructions_created. Find candidate
+        addresses with disassemble_range (lines of kind "undefined")."""
+        return post("create_function", address=address, name=name, disassemble=disassemble)
 
     # ---- Data types (modifications) --------------------------------------------------------
 

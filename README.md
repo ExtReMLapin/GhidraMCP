@@ -154,6 +154,22 @@ prevent auto-analysis or project saves, or make model analysis immune to prompt
 injection. Decompiled code, strings and symbol names remain untrusted evidence;
 read-only mode leaves that evidence intact.
 
+## Code the automatic analysis missed
+
+On raw firmware, auto-analysis often leaves code undiscovered. Two tools cover that:
+
+- `disassemble_range(start, end | length)` lists what exists in an address range (at most
+  64 KiB), inside a function or not: `instruction` and `data` lines as they are, and `undefined`
+  lines (up to 16 bytes each, with the hex bytes) for bytes that are neither. Paginated with
+  `offset`/`limit`; it never changes the program. `disassemble_function` stays the tool for a
+  function that already exists.
+- `create_function(address, name=None, disassemble=True)` disassembles from the address when
+  there is no instruction yet, creates the function (body deduced from the control flow),
+  optionally names it, and returns it with `instructions_created`. It fails with `NAME_CONFLICT`
+  if a function already contains the address and `DISASSEMBLY_FAILED` if the bytes are not valid
+  code or the memory is not executable. It does not re-run auto-analysis. It is a modification
+  tool, so `--read-only` hides it; `disassemble_range` stays available.
+
 ## Headless without a fixed binary
 
 In headless mode `--binary` is optional. Without it the server starts empty and the
