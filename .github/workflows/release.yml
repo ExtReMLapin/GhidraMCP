@@ -1,0 +1,67 @@
+name: Release
+
+# Publishes a release from the files the Build workflow already produced for the same commit:
+# nothing is built twice. To release: let Build go green on main, then push a tag such as v2.3.0.
+# With no green Build for the tagged commit, this workflow stops and publishes nothing.
+
+on:
+  push:
+    tags: [ "v*" ]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Collect the files and compute checksums, but publish nothing"
+        type: boolean
+        default: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Tag matches the package version
+      if: startsWith(github.ref, 'refs/tags/v')
+      run: |
+        version=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+        if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+          echo "Tag $GITHUB_REF_NAME does not match pyproject.toml version $version" >&2
+          exit 1
+        fi
+
+    - name: Find the green Build of this exact commit
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build.yml --commit "$GITHUB_SHA" \
+          --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+        if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
+          echo "No successful Build run for commit $GITHUB_SHA." >&2
+          echo "Run the Build workflow on this commit first (it must pass), then release again." >&2
+          exit 1
+        fi
+        echo "Using Build run $run_id"
+        echo "BUILD_RUN_ID=$run_id" >> "$GITHUB_ENV"
+
+    - name: Download what it built
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh run download "$BUILD_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir downloaded
+
+    - name: Checksums
+      run: |
+        # each artifact comes in its own folder: put every file at the top level
+        mkdir release
+        find downloaded -type f -exec mv {} release/ \;
+        ls -l release
+        cd release && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+    - name: Publish GitHub release
+      if: ${{ !inputs.dry_run }}
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
