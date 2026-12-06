@@ -1,6 +1,6 @@
 {
   "name": "ghidra-mcp",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Headless Ghidra MCP server with a guided, consent-based setup",
   "homepage": "https://github.com/ExtReMLapin/GhidraMCP",
   "repository": "https://github.com/ExtReMLapin/GhidraMCP",
