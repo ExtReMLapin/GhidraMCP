@@ -1025,3 +1025,18 @@ def test_reanalyze_errors(headless):
     assert http(backend, "POST", "reanalyze", timeout_seconds="soon")["error"]["code"] == \
         "INVALID_PARAMETER"
     assert steps(mcp) == base
+
+
+def test_every_tool_answer_was_checked_against_its_schema(request):
+    """The integration modules validate each real answer (see call()); this runs last and checks
+    that, together, they exercised every tool that has an outputSchema."""
+    from ghidra_mcp.schemas import OUTPUT_SHAPES
+    from schema_check import VALIDATED
+
+    modules = {item.module.__name__ for item in request.session.items}
+    needed = {"test_headless_integration", "test_headless_open_binary_integration",
+              "test_headless_re_tools", "test_headless_re_tools2"}
+    if not needed <= modules:
+        pytest.skip("needs the four integration modules in the same run")
+    gui_only = {"get_current_address", "get_current_function"}  # no GUI in headless mode
+    assert set(OUTPUT_SHAPES) - VALIDATED - gui_only == set()

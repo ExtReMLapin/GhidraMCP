@@ -801,18 +801,3 @@ def test_list_jump_tables_is_empty_without_a_switch_and_checks_the_function(swit
     tool_error(mcp, "list_jump_tables", "FUNCTION_NOT_FOUND", address=hex_addr(base + SWITCH_TABLE))
     _, _, sample = headless
     assert call(sample, "list_jump_tables", address=functions(sample)["add_numbers"])["tables"] == []
-
-
-def test_every_tool_answer_was_checked_against_its_schema(request):
-    """The integration modules validate each real answer (see call()); this runs last and checks
-    that, together, they exercised every tool that has an outputSchema."""
-    from ghidra_mcp.schemas import OUTPUT_SHAPES
-    from schema_check import VALIDATED
-
-    modules = {item.module.__name__ for item in request.session.items}
-    needed = {"test_headless_integration", "test_headless_open_binary_integration",
-              "test_headless_re_tools"}
-    if not needed <= modules:
-        pytest.skip("needs the three integration modules in the same run")
-    gui_only = {"get_current_address", "get_current_function"}  # no GUI in headless mode
-    assert set(OUTPUT_SHAPES) - VALIDATED - gui_only == set()

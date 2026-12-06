@@ -511,6 +511,208 @@ class CurrentAddress(Shape):
     address: str | None
 
 
+# ---- undo, memory map, code search, annotations, assembler, analysis ---------------------------------
+
+
+class UndoStatus(Shape):
+    """The undo/redo stack; the name lists start with the step the next undo/redo applies to."""
+
+    can_undo: bool
+    can_redo: bool
+    undo_name: str | None = Field(description="Next step to undo; null when the stack is empty.")
+    redo_name: str | None = Field(description="Next step to redo; null when nothing can be redone.")
+    undo_names: list[str] = Field(description="Step names, most recent first (up to 50).")
+    undo_truncated: bool = Field(description="True when more undo steps exist than listed.")
+    redo_names: list[str]
+    redo_truncated: bool
+
+
+class UndoResult(Shape):
+    """Answer of `undo` and `redo`: the steps applied, in the order they were applied."""
+
+    action: str = Field(description='"undo" or "redo".')
+    count: int
+    steps: list[str]
+    status: UndoStatus
+
+
+class BlockInfo(Shape):
+    name: str
+    start: str
+    end: str
+    size: int
+    permissions: str = Field(description='Three characters: "r" or "-", "w" or "-", "x" or "-".')
+    initialized: bool
+    is_volatile: bool
+
+
+class BlockPermissionsSet(Shape):
+    name: str
+    start: str
+    end: str
+    previous_permissions: str
+    permissions: str
+    previous_volatile: bool
+    is_volatile: bool
+    changed: bool = Field(description="False when the call changed nothing.")
+
+
+class ImageBaseSet(Shape):
+    previous_image_base: str
+    image_base: str
+    delta: str = Field(description='Signed hex difference between the new and old base ("0x0" if unchanged).')
+    changed: bool
+
+
+class RelocationInfo(Shape):
+    address: str
+    type: int = Field(description="Processor specific relocation type number.")
+    status: str = Field(description="APPLIED, UNSUPPORTED...")
+    values: list[str] = Field(description="Hex values (up to 16).")
+    bytes: str | None = Field(description="Original bytes when the loader kept them.")
+    length: int
+    symbol_name: str | None
+
+
+class EntryPointInfo(Shape):
+    address: str
+    name: str | None
+    namespace: str | None = Field(description="Null for the global namespace.")
+    symbol_type: str | None
+    is_function: bool
+    source: str | None = Field(description="Symbol source: USER_DEFINED, IMPORTED, ANALYSIS or DEFAULT.")
+
+
+class InstructionMatch(Shape):
+    address: str
+    mnemonic: str
+    instruction: str
+    bytes: str
+    function: FunctionRef | None = Field(description="Containing function, null outside any.")
+
+
+class InstructionMatches(Page[InstructionMatch]):
+    truncated: bool = Field(
+        description="True when the search stopped early: `total` is then a lower bound."
+    )
+    stopped_by: str | None = Field(
+        description='"match_limit", "scan_limit" or "time_limit" when truncated, else null.'
+    )
+    scanned: int = Field(description="Number of instructions examined.")
+
+
+class PcodeOp(Shape):
+    """One p-code operation; varnodes read "RAX:8", "const:0x1:4", "unique:0x1000:8", "ram:0x401000:4"."""
+
+    address: str = Field(description="Address of the instruction it comes from.")
+    op: str = Field(description="Opcode: COPY, INT_ADD, LOAD, CBRANCH...")
+    output: str | None = Field(description="Null for operations without output (STORE, branches).")
+    inputs: list[str | None]
+
+
+class PcodeBlock(Shape):
+    index: int
+    start: str
+    stop: str
+    in_: list[int] = Field(alias="in", description="Indexes of the predecessor blocks.")
+    out: list[int] = Field(description="Indexes of the successor blocks.")
+    ops: list[PcodeOp]
+
+
+class Pcode(Shape):
+    """Answer of `get_pcode`: level "raw" fills address, instruction, length and ops; level "high"
+    fills function, op_count and blocks."""
+
+    level: str = Field(description='"raw" or "high".')
+    truncated: bool
+    address: str | None = Field(default=None, description="Raw level: the instruction's address.")
+    instruction: str | None = Field(default=None, description="Raw level: the instruction text.")
+    length: int | None = Field(default=None, description="Raw level: the instruction length in bytes.")
+    ops: list[PcodeOp] | None = Field(default=None, description="Raw level only.")
+    function: FunctionRef | None = Field(default=None, description="High level only.")
+    op_count: int | None = Field(default=None, description="High level: operations listed, all blocks.")
+    blocks: list[PcodeBlock] | None = Field(default=None, description="High level only.")
+
+
+class BookmarkInfo(Shape):
+    address: str
+    type: str = Field(description="Note, Info, Warning, Error, Analysis or a program-defined type.")
+    category: str = Field(description='Free text; "" for none.')
+    comment: str | None
+
+
+class BookmarkSet(Shape):
+    bookmark: BookmarkInfo
+    created: bool = Field(description="False when it replaced the comment of an existing bookmark.")
+    previous_comment: str | None
+
+
+class EquateRefInfo(Shape):
+    address: str
+    operand_index: int
+
+
+class EquateInfo(Shape):
+    name: str
+    value: int
+    value_hex: str = Field(description='Same value in hex, sign kept ("-0x10").')
+    reference_count: int
+    references: list[EquateRefInfo] = Field(description="Up to 32 references.")
+    references_truncated: bool
+
+
+class EquateSet(Shape):
+    address: str
+    operand_index: int
+    name: str
+    value: int
+    value_hex: str
+    equate_created: bool
+    reference_created: bool = Field(description="False when the same equate was already applied.")
+    replaced_equate: str | None = Field(description="Name of the equate this one replaced, if any.")
+    reference_count: int
+
+
+class EquateCleared(Shape):
+    address: str
+    operand_index: int
+    removed: list[str] = Field(description="Names of the equates removed from the operand.")
+    equates_deleted: list[str] = Field(description="Those that were left without reference and deleted.")
+
+
+class Assembled(Shape):
+    """Answer of `assemble_at`; with dry_run nothing was written (`written` false)."""
+
+    address: str
+    instruction: str = Field(description="The text as given.")
+    assembled_as: str = Field(description="The text the assembler accepted (as written, upper or lower case).")
+    bytes: str = Field(description="Assembled bytes, hex separated by spaces.")
+    length: int
+    dry_run: bool
+    written: bool
+    old_bytes: str | None = Field(description="Bytes at the address over the same length, null if unreadable.")
+    old_instruction: str | None = Field(description="Instruction decoded there before, if any.")
+    old_instruction_length: int | None
+    instructions_cleared: int
+    redisassembled: bool
+    mode: str = Field(description='"thumb", "arm" or "auto".')
+    mode_applied: bool
+    note: str | None
+
+
+class Reanalyzed(Shape):
+    start: str | None = Field(description="First address of the range; null for the whole program.")
+    end: str | None
+    background: bool = Field(description="True in the GUI, where analysis is only scheduled.")
+    completed: bool
+    timed_out: bool
+    elapsed_millis: int
+    functions_before: int
+    functions_after: int
+    log: str | None = Field(description="Analysis log (first 4000 characters); null in the GUI.")
+    log_truncated: bool
+
+
 # ---- headless -----------------------------------------------------------------------------------
 
 
@@ -627,6 +829,25 @@ OUTPUT_SHAPES: dict[str, Any] = {
     "set_function_attributes": AttributesSet,
     "add_reference": ReferenceAdded,
     "remove_reference": ReferenceInfo,
+    # undo, memory map, code search, annotations, assembler, analysis
+    "undo": UndoResult,
+    "redo": UndoResult,
+    "undo_status": UndoStatus,
+    "create_memory_block": BlockInfo,
+    "set_block_permissions": BlockPermissionsSet,
+    "set_image_base": ImageBaseSet,
+    "list_relocations": Page[RelocationInfo],
+    "list_entry_points": Page[EntryPointInfo],
+    "search_instructions": InstructionMatches,
+    "get_pcode": Pcode,
+    "list_bookmarks": Page[BookmarkInfo],
+    "set_bookmark": BookmarkSet,
+    "delete_bookmark": BookmarkInfo,
+    "list_equates": Page[EquateInfo],
+    "set_equate": EquateSet,
+    "clear_equate": EquateCleared,
+    "assemble_at": Assembled,
+    "reanalyze": Reanalyzed,
     # headless
     "open_binary": HeadlessStatus,
     "ghidra_status": HeadlessStatus,
