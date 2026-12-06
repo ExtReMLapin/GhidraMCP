@@ -22,6 +22,127 @@ RESTRICTED_EXTENSIONS_PROPERTY = "ghidra.extensions.classpath.restricted"
 
 NO_PROGRAM_MESSAGE = "No binary is open yet. Call open_binary(path) first."
 
+# The fixed steps of loading a binary, in order. `status` is one of them while that step runs.
+# A step that does not apply (the file is already in the project, already analyzed, nothing to
+# save, analyze=False) is skipped, so the rank of a step never changes.
+LOAD_STEPS = ("opening project", "importing", "analyzing", "saving")
+
+PROGRESS_MONITOR_CLASS = "com.lauriewired.ghidramcp.headless.ProgressMonitor"
+
+
+class PropertyHookNoiseFilter(logging.Filter):
+    """Drops one known, harmless error of PyGhidra's `pyghidra.properties` logger, nothing else.
+
+    With JPype 1.8 (what `uvx` resolves; uv.lock pins 1.5.2, and 1.7.1 is clean too) PyGhidra's
+    hook that adds property shortcuts to Java classes (`__jclass_init__`) runs for about 60
+    core classes (java.lang.Object, String, Class...) before the class's `class_` slot exists, and
+    logs "Failed to add property customizations for <java class ...>" with a traceback ending in
+    `AttributeError: Java slot is null`. Measured with PyGhidra 3.2.0 and JPype 1.5.2, 1.7.1 and
+    1.8.1: the classes behave the same afterwards (the same properties work), so only the log is
+    lost. A record is dropped only if it comes from that logger, has that message and carries
+    that exception; any other error from the logger is still shown."""
+
+    LOGGER = "pyghidra.properties"
+    MESSAGE = "Failed to add property customizations for"
+    ERROR = "Java slot is null"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dropped = 0
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.name != self.LOGGER or not str(record.msg).startswith(self.MESSAGE):
+            return True
+        exc = record.exc_info[1] if record.exc_info else None
+        if isinstance(exc, AttributeError) and self.ERROR in str(exc):
+            self.dropped += 1
+            return False
+        return True
+
+
+def silence_pyghidra_property_noise() -> PropertyHookNoiseFilter:
+    """Installs PropertyHookNoiseFilter on the `pyghidra.properties` logger (once). Must be done
+    before the JVM starts: that is when the hook runs."""
+    logger_ = logging.getLogger(PropertyHookNoiseFilter.LOGGER)
+    for existing in logger_.filters:
+        if isinstance(existing, PropertyHookNoiseFilter):
+            return existing
+    noise = PropertyHookNoiseFilter()
+    logger_.addFilter(noise)
+    return noise
+
+
+def read_monitor(monitor, resolve_address=None) -> dict:
+    """Reads what a Ghidra TaskMonitor reports, without blocking the thread that uses it.
+
+    Returns message, current, maximum and percent; each is None when the monitor does not know:
+    no message, no progress set yet (Ghidra's -1), no maximum (0), or an indeterminate task
+    (then percent is None whatever the numbers are). The monitor's fields are read one by one
+    while the task keeps changing them, so the values can be a little out of step (for instance
+    current above maximum right after an analyzer starts: percent is capped at 100).
+
+    A ProgressMonitor (see ProgressMonitor.java) also tells the analyzer that is running, how many
+    distinct analyzers have started out of how many are enabled, and the last address text its
+    messages mentioned; `resolve_address` turns that text into an address of the program, or
+    None if it is not one. Those are None for any other monitor."""
+    unknown = {
+        "message": None, "current": None, "maximum": None, "percent": None,
+        "analyzer": None, "analyzers_started": None, "analyzers_enabled": None, "address": None,
+    }
+    if monitor is None:
+        return unknown
+    try:
+        message = monitor.getMessage()
+        current = int(monitor.getProgress())
+        maximum = int(monitor.getMaximum())
+        indeterminate = bool(monitor.isIndeterminate())
+    except Exception:  # noqa: BLE001 - e.g. the JVM is shutting down; progress is best effort
+        return unknown
+    message = str(message).strip() if message is not None else ""
+    current_value = current if current >= 0 else None
+    maximum_value = maximum if maximum > 0 else None
+    percent = None
+    if current_value is not None and maximum_value is not None and not indeterminate:
+        percent = round(100.0 * min(current_value, maximum_value) / maximum_value, 1)
+    result = {
+        **unknown,
+        "message": message or None,
+        "current": current_value,
+        "maximum": maximum_value,
+        "percent": percent,
+    }
+    try:
+        if hasattr(monitor, "getAnalyzer"):
+            tracked = int(monitor.getAnalyzersTracked())
+            if tracked:
+                analyzer = monitor.getAnalyzer()
+                result["analyzer"] = str(analyzer) if analyzer is not None else None
+                result["analyzers_started"] = int(monitor.getAnalyzersStarted())
+                result["analyzers_enabled"] = tracked
+            text = monitor.getAddress()
+            if text is not None and resolve_address is not None:
+                result["address"] = resolve_address(str(text))
+    except Exception:  # noqa: BLE001 - best effort, as above
+        pass
+    return result
+
+
+def progress_info(status: str, monitor=None, resolve_address=None) -> dict:
+    """The `progress` object of ghidra_status.
+
+    `phase` is the status. `step` and `steps` locate it in LOAD_STEPS (step is 0 when nothing is
+    loading: "no program", "queued", "failed"; it is `steps` once "ready"). The rest comes from
+    `monitor`, the progress of what Ghidra is doing inside the current step (see read_monitor),
+    and is all None when the step has no monitor."""
+    if status in LOAD_STEPS:
+        step = LOAD_STEPS.index(status) + 1
+    elif status == "ready":
+        step = len(LOAD_STEPS)
+    else:
+        step = 0
+    inner = read_monitor(monitor if status in LOAD_STEPS else None, resolve_address)
+    return {"phase": status, "step": step, "steps": len(LOAD_STEPS), **inner}
+
 
 class HeadlessError(RuntimeError):
     pass
@@ -81,7 +202,12 @@ class HeadlessSession:
         self._program = None
         self._consumer = None
         self._server = None
-        self._monitor = None
+        self._monitor = None  # the analysis monitor: the only one request_open()/request_stop() cancel
+        # What describe() reports as the progress inside the current step: the monitor of the
+        # step named by _progress_phase (read from other threads; replaced as a pair, see
+        # _begin_step).
+        self._progress_monitor = None
+        self._progress_phase: str | None = None
         self._closing = threading.Event()
         self._jobs: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
@@ -194,6 +320,27 @@ class HeadlessSession:
             self._program.save("ghidra-mcp save_program", self._task_monitor())
         return {"program": str(self._program.getName()), "saved": changed}
 
+    def progress(self) -> dict:
+        """Thread-safe: where the current load is (see progress_info). Never blocks the thread
+        that loads: it only reads the monitor's latest values."""
+        status = self.backend.status
+        monitor = self._progress_monitor if self._progress_phase == status else None
+        return progress_info(status, monitor, self._resolve_address)
+
+    def _resolve_address(self, text: str) -> str | None:
+        """`text` as an address of the open program (in its memory), in the form the other tools
+        print, or None. Used to turn what an analyzer's message mentions into a cursor."""
+        program = self._program
+        if program is None:
+            return None
+        try:
+            address = program.getAddressFactory().getAddress(text)
+            if address is not None and program.getMemory().contains(address):
+                return str(address)
+        except Exception:  # noqa: BLE001 - not an address of this program
+            pass
+        return None
+
     def describe(self) -> dict:
         opts = self.options
         return {
@@ -203,6 +350,7 @@ class HeadlessSession:
             "project_dir": str(self._project_dir) if self._project_dir is not None else None,
             "project_name": opts.project_name,
             "temporary_project": self._temp_dir is not None,
+            "progress": self.progress(),
         }
 
     # ---- loading on the Ghidra thread --------------------------------------------------------
@@ -247,6 +395,7 @@ class HeadlessSession:
                 self._project.close()
         finally:
             self._server = self._program = self._consumer = self._project = None
+            self._progress_phase = self._progress_monitor = None
             self._project_dir = None
             self._discard_changes = False
             if self._temp_dir is not None:
@@ -269,6 +418,7 @@ class HeadlessSession:
                 "(or uvx --from 'ghidra-mcp[headless]' ...)"
             ) from e
 
+        noise = silence_pyghidra_property_noise()
         launcher = HeadlessPyGhidraLauncher(install_dir=self.options.ghidra_install_dir)
         jar = self._explicit_extension_jar()
         if jar is not None:
@@ -278,6 +428,8 @@ class HeadlessSession:
             launcher.add_class_files(str(jar))
         logger.info("Starting Ghidra from %s", launcher.install_dir)
         launcher.start()
+        if noise.dropped:
+            logger.debug("Ignored %d known PyGhidra/JPype property-hook errors", noise.dropped)
 
         import jpype
 
@@ -341,28 +493,77 @@ class HeadlessSession:
                 ) from e
             raise
 
+    def _new_monitor(self, cancellable: bool):
+        """A monitor that remembers what the task reports (see ProgressMonitor.java). With an
+        extension jar that predates it, falls back to Ghidra's plain adapter, which ignores
+        progress: the steps are then reported without anything inside them."""
+        import jpype
+
+        try:
+            return jpype.JClass(PROGRESS_MONITOR_CLASS)(cancellable)
+        except Exception:  # noqa: BLE001 - class missing from an older GhidraMCP jar
+            logger.warning("%s not found; progress inside a step is unavailable", PROGRESS_MONITOR_CLASS)
+            from ghidra.util.task import TaskMonitorAdapter
+
+            return TaskMonitorAdapter(cancellable)
+
+    def _begin_step(self, step: str, monitored: bool = False, cancellable: bool = False):
+        """Makes `step` (one of LOAD_STEPS) the current status; returns the monitor that reports
+        its progress to describe(), or None when `monitored` is false."""
+        monitor = self._new_monitor(cancellable) if monitored else None
+        self._progress_phase = None  # a reader must not pair the new status with the old monitor
+        self._progress_monitor = monitor
+        self._progress_phase = step
+        self.backend.status = step
+        return monitor
+
+    def _track_analyzers(self, monitor) -> None:
+        """Tells a ProgressMonitor which analyzers are enabled for the program, so that it can
+        report "analyzer 7 of 24". The analyzers are the boolean options of the program's analysis
+        options that name an analyzer of the program's analysis manager; their value says whether
+        they run. Not every enabled analyzer necessarily runs (one with nothing to do is never
+        started) and one may run several times. Does nothing for a plain monitor."""
+        if not hasattr(monitor, "trackAnalyzers"):
+            return
+        try:
+            import jpype
+            from ghidra.app.plugin.core.analysis import AutoAnalysisManager
+            from ghidra.program.model.listing import Program
+
+            manager = AutoAnalysisManager.getAnalysisManager(self._program)
+            options = self._program.getOptions(Program.ANALYSIS_PROPERTIES)
+            names = [
+                str(name)
+                for name in options.getOptionNames()
+                if manager.getAnalyzer(name) is not None and options.getBoolean(name, False)
+            ]
+            monitor.trackAnalyzers(jpype.JArray(jpype.JString)(names))
+        except Exception:  # noqa: BLE001 - only the "analyzer n of m" figures are lost
+            logger.warning("Could not list the enabled analyzers", exc_info=True)
+
     def _open_program(self) -> None:
         import pyghidra
         from ghidra.program.util import GhidraProgramUtilities
-        from ghidra.util.task import TaskMonitorAdapter
 
         opts = self.options
-        self.backend.status = "opening project"
+        self._begin_step("opening project")
         self._project = self._open_project()
         program_path = "/" + opts.binary.name
         imported = False
         if self._project.getProjectData().getFile(program_path) is None:
-            self.backend.status = "importing"
+            # Not cancellable: abandoning an import was never possible, and a half-finished one
+            # must not reach the project.
+            monitor = self._begin_step("importing", monitored=True)
             logger.info("Importing %s", opts.binary)
             loader = pyghidra.program_loader().project(self._project).source(str(opts.binary))
-            loader = loader.name(opts.binary.name)
+            loader = loader.name(opts.binary.name).monitor(monitor)
             if opts.language:
                 loader = loader.language(opts.language)
             if opts.compiler:
                 loader = loader.compiler(opts.compiler)
             results = loader.load()
             try:
-                program_path = results.getPrimary().save(self._task_monitor()).getPathname()
+                program_path = results.getPrimary().save(monitor).getPathname()
             finally:
                 results.close()
             imported = True
@@ -372,9 +573,9 @@ class HeadlessSession:
         self._program, self._consumer = pyghidra.consume_program(self._project, program_path)
 
         if opts.analyze and (imported or not GhidraProgramUtilities.isAnalyzed(self._program)):
-            self.backend.status = "analyzing"
+            self._monitor = self._begin_step("analyzing", monitored=True, cancellable=True)
+            self._track_analyzers(self._monitor)
             logger.info("Analyzing %s (this can take a while)", self._program.getName())
-            self._monitor = TaskMonitorAdapter(True)
             try:
                 pyghidra.analyze(self._program, self._monitor)
             finally:
@@ -384,8 +585,9 @@ class HeadlessSession:
                 raise HeadlessError("Analysis was interrupted")
             if self._should_save() and self._program.isChanged():
                 # Keep the analysis even if the MCP client kills this process later.
+                monitor = self._begin_step("saving", monitored=True)
                 logger.info("Saving the analysis of %s", self._program.getName())
-                self._program.save("ghidra-mcp analysis", self._task_monitor())
+                self._program.save("ghidra-mcp analysis", monitor)
 
     def _serve(self) -> None:
         import jpype
@@ -396,4 +598,5 @@ class HeadlessSession:
         logger.info("Serving %s on %s", self._program.getName(), url)
         with self._lock:
             if self._load_generation == self._generation:
+                self._progress_phase = self._progress_monitor = None
                 self.backend.set_ready(url)

@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import logging
 import re
 import time
 from pathlib import Path
 from typing import Any, Literal
 
-from mcp.server.fastmcp import FastMCP
+import anyio.to_thread
+from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from ghidra_mcp.backend import BackendError, GhidraBackend
+from ghidra_mcp.schemas import output_schema_for
+
+logger = logging.getLogger("ghidra_mcp.server")
 
 CAP_GUI_CONTEXT = "gui_context"
 
@@ -113,7 +118,25 @@ def _register(
     meta = None
     if fn.__name__ in LARGE_OUTPUT_TOOLS:
         meta = {"anthropic/maxResultSizeChars": MAX_RESULT_SIZE_CHARS}
-    return mcp.tool(title=_title(fn.__name__), annotations=annotations, meta=meta)(fn)
+    registered = mcp.tool(title=_title(fn.__name__), annotations=annotations, meta=meta)(fn)
+    _publish_output_schema(mcp, fn.__name__)
+    return registered
+
+
+def _publish_output_schema(mcp: FastMCP, name: str) -> None:
+    """Gives the tool the real JSON Schema of its answer (ghidra_mcp.schemas).
+
+    Tools return a plain dict (`Result`), so FastMCP would only publish "an object". Annotating
+    them with the shapes would make FastMCP rebuild every answer through pydantic (dropping
+    unknown fields, adding the missing optional ones as null); instead the answer is kept as the
+    backend sent it and only the schema that describes it is replaced."""
+    schema = output_schema_for(name)
+    if schema is None:
+        return
+    try:
+        mcp._tool_manager.get_tool(name).fn_metadata.output_schema = schema
+    except AttributeError:  # the SDK changed its internals: keep its generic schema
+        logger.warning("Cannot set the output schema of %s with this version of the mcp SDK", name)
 
 
 Result = dict[str, Any]
@@ -156,6 +179,100 @@ def _fields_json(fields: list[StructField] | None) -> str | None:
     if fields is None:
         return None
     return json.dumps([f.model_dump(exclude_none=True) for f in fields])
+
+
+# How often a client that asked for progress hears about a load that is still running, and how
+# often the wait loop looks at the backend (so a load that ends is noticed at once).
+PROGRESS_INTERVAL = 1.0
+WAIT_POLL = 0.5
+
+
+def progress_notification(info: dict) -> tuple[float, float, str] | None:
+    """The (progress, total, message) of a `notifications/progress` for a ghidra_status result.
+
+    progress counts steps: the steps already finished plus the fraction of the current step,
+    out of `steps`. Inside "analyzing" that fraction is the analyzers started so far out of the
+    enabled ones (the current analyzer counting for its own percent): a rough figure, since not
+    every enabled analyzer runs and some run again, but one that does not restart with each
+    analyzer; elsewhere it is the percent of the monitor's task (0 when it reports none).
+    ProgressReporter keeps the values it sends increasing. The message says where the load
+    really is. None when `info` carries no progress."""
+    progress = info.get("progress")
+    if not progress:
+        return None
+    steps = progress["steps"]
+    step = progress["step"]
+    inner = (progress.get("percent") or 0.0) / 100.0
+    enabled = progress.get("analyzers_enabled")
+    started = progress.get("analyzers_started")
+    if info.get("status") == "ready":
+        value = float(steps)
+    else:
+        value = float(max(0, step - 1))
+        if enabled and started:
+            value += min(0.99, (started - 1 + inner) / enabled)
+        elif progress.get("percent") is not None:
+            value += min(0.99, inner)
+    text = progress["phase"]
+    if step:
+        text += f" (step {step}/{steps})"
+    if enabled and started:
+        text += f", analyzer {started} of {enabled} started"
+    if progress.get("message"):
+        text += f": {progress['message']}"
+    if progress.get("maximum"):
+        text += f" {progress.get('current') or 0}/{progress['maximum']}"
+        if progress.get("percent") is not None:
+            text += f" ({progress['percent']:g}%)"
+    if progress.get("address"):
+        text += f" at {progress['address']}"
+    return value, float(steps), text
+
+
+class ProgressReporter:
+    """Sends MCP progress notifications for one tool call, at most once per `interval` seconds.
+
+    Does nothing unless the client put a progressToken in the request, nor when the tool runs
+    outside a request (tests call tools directly). A failing notification (client gone) turns
+    the reporter off instead of failing the tool."""
+
+    def __init__(self, ctx: Context | None, interval: float | None = None):
+        self.interval = PROGRESS_INTERVAL if interval is None else interval
+        self.ctx = ctx if self._has_token(ctx) else None
+        self._last_sent = float("-inf")
+        self._last_value = float("-inf")
+
+    @staticmethod
+    def _has_token(ctx) -> bool:
+        try:
+            meta = ctx.request_context.meta
+        except (AttributeError, ValueError):  # no context, or none outside a request
+            return False
+        return getattr(meta, "progressToken", None) is not None
+
+    @property
+    def active(self) -> bool:
+        return self.ctx is not None
+
+    async def report(self, info: dict, force: bool = False) -> None:
+        if self.ctx is None:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_sent < self.interval:
+            return
+        notification = progress_notification(info)
+        if notification is None:
+            return
+        value, total, message = notification
+        # The protocol wants progress to increase with every notification.
+        value = max(value, self._last_value + 1e-6)
+        self._last_sent = now
+        self._last_value = value
+        try:
+            await self.ctx.report_progress(value, total, message)
+        except Exception:  # noqa: BLE001 - progress is best effort
+            logger.debug("Progress notification failed; no more will be sent", exc_info=True)
+            self.ctx = None
 
 
 def create_server(
@@ -883,35 +1000,46 @@ def _register_headless_tools(mcp: FastMCP, backend, session, read_only: bool) ->
             allowed = ", ".join(str(root) for root in roots)
             raise ToolError(f"{binary} is outside the allowed directories: {allowed}")
 
-    def wait_for(wait_seconds: float) -> Result:
+    async def wait_for(wait_seconds: float, ctx: Context | None = None) -> Result:
+        # Async so that the event loop stays free (other requests, progress notifications) while
+        # the load runs; the wait itself is a short blocking call in a worker thread.
+        reporter = ProgressReporter(ctx)
         deadline = time.monotonic() + max(0.0, min(wait_seconds, 600.0))
         while True:
             remaining = deadline - time.monotonic()
-            if backend.wait_ready(max(0.0, min(remaining, 1.0))):
+            timeout = max(0.0, min(remaining, WAIT_POLL))
+            if await anyio.to_thread.run_sync(backend.wait_ready, timeout):
                 break
             if remaining <= 0:
                 break
+            if reporter.active:
+                await reporter.report(session.describe())
         info = session.describe()
         if info["status"] == "failed":
             raise ToolError(f"Opening {info['binary']} failed: {info['error']}")
         if info["status"] != "ready":
             info["hint"] = "Still loading/analyzing; call ghidra_status later."
+        else:
+            await reporter.report(info, force=True)
         return info
 
     if session.dynamic:
 
-        def open_binary(
+        async def open_binary(
             path: str,
             analyze: bool = True,
             wait_seconds: float = 120,
             language: str | None = None,
             compiler: str | None = None,
+            ctx: Context | None = None,
         ) -> Result:
             """Open a binary (EXE, DLL, SO, ELF, firmware...) in headless Ghidra: imports it into
             its own project (kept between runs when the server has --projects-root) and
             auto-analyzes it. Closes and saves the previously open binary. Waits up to
             wait_seconds for analysis, then returns the status ("ready", or still
-            "importing"/"analyzing": poll ghidra_status). language and compiler (e.g.
+            "importing"/"analyzing": poll ghidra_status) with a `progress` object (see
+            ghidra_status). While it waits, a client that sent a progressToken receives MCP
+            progress notifications about once a second. language and compiler (e.g.
             "x86:LE:64:default", "windows") are only needed for raw binaries."""
             binary = Path(path).expanduser()
             if not binary.is_absolute():
@@ -921,17 +1049,31 @@ def _register_headless_tools(mcp: FastMCP, backend, session, read_only: bool) ->
                 raise ToolError(f"File not found: {binary}")
             check_allowed(binary)
             session.request_open(session.options_for(binary, analyze, language, compiler))
-            return wait_for(wait_seconds)
+            return await wait_for(wait_seconds, ctx)
 
         # Writes project files and replaces the open program, but destroys nothing.
         _register(mcp, open_binary, read_only=False, destructive=False, idempotent=True)
 
-    def ghidra_status(wait_seconds: float = 0) -> Result:
-        """Which binary is open and whether it is ready ("no program", "queued", "opening project",
-        "importing", "analyzing", "ready" or "failed"). Optionally waits up to wait_seconds for
-        the current load to finish."""
+    async def ghidra_status(wait_seconds: float = 0, ctx: Context | None = None) -> Result:
+        """Which binary is open and whether it is ready: `status` is "no program", "queued",
+        "opening project", "importing", "analyzing", "saving", "ready" or "failed". Optionally
+        waits up to wait_seconds for the current load to finish (a client that sent a
+        progressToken then receives MCP progress notifications about once a second).
+
+        `progress` says how far the load is: `phase` (the status), `step` and `steps` (the
+        position among the fixed steps "opening project", "importing", "analyzing", "saving";
+        step is 0 when nothing is loading and equals steps once ready; a step that does not
+        apply, such as importing a file already in the project, is skipped but keeps its rank)
+        and, for what Ghidra is doing inside the current step, `message` (the current task, e.g.
+        the name of the analyzer), `current`, `maximum` and `percent`. Those four come from
+        Ghidra's own task monitor and are null when it reports nothing: percent is null when
+        the maximum is unknown (0) or the task is indeterminate, and everything is null while
+        opening the project. The number of analyzers is not known in advance, so there is no
+        overall percentage: current and maximum restart from 0 for each analyzer and `message`
+        says which one it is. An analyzer that reports no maximum may briefly show the previous
+        one's. The values are read while Ghidra keeps working and may be a little out of step."""
         if wait_seconds > 0:
-            return wait_for(wait_seconds)
+            return await wait_for(wait_seconds, ctx)
         return session.describe()
 
     _register(mcp, ghidra_status, read_only=True)

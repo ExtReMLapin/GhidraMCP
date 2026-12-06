@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 import requests
 from mcp.server.fastmcp.exceptions import ToolError
+from schema_check import check_output
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -56,6 +57,7 @@ def headless(request):
 def call(mcp, tool, **args):
     result = asyncio.run(mcp.call_tool(tool, args))
     if isinstance(result, tuple):
+        check_output(mcp, tool, result[1])  # the real answer must match the published schema
         return result[1]
     return json.loads(result[0].text)
 
@@ -841,3 +843,19 @@ def test_create_function_failures_roll_back(raw_code):
     # Auto-analysis was never run: only functions we created exist.
     found = {int(f["address"], 16) for f in call(mcp, "list_functions")["items"]}
     assert found <= {base, base + 0x10, base + 0x20}
+
+
+def test_remaining_tools_answer_with_their_published_shape(headless):
+    """Tools no other test calls, so that every answer is checked against its outputSchema."""
+    _, _, mcp = headless
+    fns = functions(mcp)
+    main = fns.get("main") or next(iter(fns.values()))
+    assert call(mcp, "search_functions_by_name", query="a")["total"] >= 0
+    call(mcp, "list_classes")
+    call(mcp, "list_exports")
+    call(mcp, "list_data_type_categories")
+    assert call(mcp, "get_function_xrefs", address=main)["items"] is not None
+    labelled = next((d for d in call(mcp, "list_data_items", limit=2000)["items"] if d["label"]), None)
+    if labelled is not None:
+        renamed = call(mcp, "rename_data", address=labelled["address"], new_name="mcp_schema_probe")
+        call(mcp, "rename_data", address=labelled["address"], new_name=renamed["old_name"])
