@@ -15,7 +15,8 @@ public final class Model {
 
 	public record FunctionInfo(String name, String address, String signature, String namespace,
 			String bodyStart, String bodyEnd, long bodySize, String callingConvention,
-			boolean isThunk, boolean isExternal) {
+			boolean isThunk, boolean isExternal, boolean noReturn, boolean inline,
+			List<String> tags) {
 	}
 
 	public record ProgramInfo(String name, String projectPath, String executablePath,
@@ -147,5 +148,95 @@ public final class Model {
 	/** A struct or union field as supplied by the client. */
 	public record FieldSpec(String name, String type, Integer offset, String comment,
 			Integer bitSize, Integer bitOffset) {
+	}
+
+	// ---- disassemble_at, registers --------------------------------------------------------
+
+	/**
+	 * Result of disassemble_at. {@code mode} is the mode asked for ("thumb", "arm", "auto"),
+	 * {@code modeApplied} is false when the language has no ARM/Thumb switch (the mode was
+	 * ignored). {@code address} is the address actually used (bit 0 removed for Thumb).
+	 */
+	public record Disassembled(String address, String mode, boolean modeApplied, String note,
+			int instructionsCreated, List<InstructionLine> instructions, boolean truncated) {
+	}
+
+	public record RegisterSet(String register, String start, String end, String value,
+			String previousValue) {
+	}
+
+	// ---- Comments -----------------------------------------------------------------------------
+
+	public record Comments(String address, String pre, String post, String eol, String plate,
+			String repeatable) {
+	}
+
+	// ---- Symbols ------------------------------------------------------------------------------
+
+	public record SymbolInfo(String name, String address, String namespace, String type,
+			String source, boolean primary, boolean external) {
+	}
+
+	public record LabelCreated(SymbolInfo symbol, boolean namespaceCreated) {
+	}
+
+	public record LabelDeleted(String address, String name, String namespace) {
+	}
+
+	// ---- Function attributes ------------------------------------------------------------------
+
+	public record AttributesSet(FunctionRef function, boolean noReturn, boolean inline,
+			String callingConvention, List<String> tags, List<String> changes) {
+	}
+
+	// ---- References ---------------------------------------------------------------------------
+
+	public record ReferenceInfo(String from, String to, String type, int operandIndex,
+			String source, boolean primary) {
+	}
+
+	public record ReferenceAdded(ReferenceInfo reference, boolean created) {
+	}
+
+	// ---- Call graph ---------------------------------------------------------------------------
+
+	public record CallGraphNode(String name, String address, int depth, boolean external,
+			boolean thunk) {
+	}
+
+	public record CallGraphEdge(String from, String to, boolean cycle) {
+	}
+
+	/**
+	 * A bounded call graph. {@code truncated}: the node limit was reached, so some functions and
+	 * edges are missing. {@code depthLimited}: the deepest nodes have neighbors that were not
+	 * followed. {@code cycles}: number of edges that close a cycle (also marked on the edges).
+	 */
+	public record CallGraph(FunctionRef root, String direction, int depth, int maxNodes,
+			List<CallGraphNode> nodes, List<CallGraphEdge> edges, int cycles, boolean truncated,
+			boolean depthLimited) {
+	}
+
+	// ---- Decompiler-based views ---------------------------------------------------------------
+
+	public record VariableInfo(String name, String type, int size, String kind, Integer index,
+			String storage, Integer stackOffset, String register) {
+	}
+
+	public record FunctionVariables(FunctionRef function, List<VariableInfo> variables,
+			boolean truncated) {
+	}
+
+	public record JumpCase(String address, Integer value) {
+	}
+
+	public record LoadTableInfo(String address, int size, int count) {
+	}
+
+	public record JumpTableInfo(String switchAddress, int caseCount, List<JumpCase> cases,
+			List<LoadTableInfo> loadTables, boolean truncated) {
+	}
+
+	public record JumpTables(FunctionRef function, List<JumpTableInfo> tables) {
 	}
 }

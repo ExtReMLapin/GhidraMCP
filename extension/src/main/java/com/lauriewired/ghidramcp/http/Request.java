@@ -111,6 +111,12 @@ public final class Request {
 		};
 	}
 
+	/** An optional boolean parameter, or null if absent. */
+	public Boolean optionalBool(String name) {
+		String value = params.get(name);
+		return value == null || value.isEmpty() ? null : bool(name, false);
+	}
+
 	/** An optional JSON-encoded parameter, or null if absent. */
 	public <T> T json(String name, Type type) {
 		String value = params.get(name);

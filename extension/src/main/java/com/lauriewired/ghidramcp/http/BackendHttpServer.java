@@ -15,6 +15,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import com.google.gson.reflect.TypeToken;
+import com.lauriewired.ghidramcp.core.CodeOperations;
 import com.lauriewired.ghidramcp.core.DataTypeOperations;
 import com.lauriewired.ghidramcp.core.GhidraAnalysisService;
 import com.lauriewired.ghidramcp.core.McpException;
@@ -41,6 +42,7 @@ public final class BackendHttpServer {
 	private static final Set<String> ALLOWED_HOSTS = Set.of("127.0.0.1", "localhost", "[::1]");
 
 	private static final Type FIELD_LIST = new TypeToken<List<FieldSpec>>() {}.getType();
+	private static final Type STRING_LIST = new TypeToken<List<String>>() {}.getType();
 	private static final Type ENUM_VALUES = new TypeToken<LinkedHashMap<String, Long>>() {}.getType();
 
 	@FunctionalInterface
@@ -54,6 +56,7 @@ public final class BackendHttpServer {
 	private final ProgramProvider provider;
 	private final GhidraAnalysisService service;
 	private final DataTypeOperations dataTypes;
+	private final CodeOperations code;
 	private final Map<String, Route> routes = new LinkedHashMap<>();
 	private HttpServer server;
 	private ExecutorService executor;
@@ -62,6 +65,7 @@ public final class BackendHttpServer {
 		this.provider = provider;
 		this.service = new GhidraAnalysisService(provider::runWrite);
 		this.dataTypes = new DataTypeOperations(provider::runWrite);
+		this.code = new CodeOperations(provider::runWrite);
 		registerRoutes();
 	}
 
@@ -136,7 +140,22 @@ public final class BackendHttpServer {
 		post("/set_disassembly_comment", (q, p) -> service.setComment(p, q.required("address"), q.present("comment"), CommentType.EOL));
 		post("/set_function_prototype", (q, p) -> service.setFunctionPrototype(p, q.required("function_address"), q.required("prototype"), provider.getDataTypeService(), monitor));
 		post("/set_local_variable_type", (q, p) -> service.setLocalVariableType(p, q.required("function_address"), q.required("variable_name"), q.required("new_type"), monitor));
-		post("/create_function", (q, p) -> service.createFunction(p, q.required("address"), q.optional("name"), q.bool("disassemble", true), monitor));
+		post("/create_function", (q, p) -> service.createFunction(p, q.required("address"), q.optional("name"), q.bool("disassemble", true), q.optional("mode"), monitor));
+
+		get("/comments", (q, p) -> code.getComments(p, q.required("address")));
+		get("/symbols", (q, p) -> code.listSymbols(p, q.optional("namespace"), q.optional("filter"), q.offset(), q.limit(100)));
+		get("/call_graph", (q, p) -> code.getCallGraph(p, q.required("address"), q.optional("direction"), q.intParam("depth", 2), q.intParam("max_nodes", 200)));
+		get("/function_variables", (q, p) -> code.getFunctionVariables(p, q.required("address"), monitor));
+		get("/jump_tables", (q, p) -> code.listJumpTables(p, q.required("address"), monitor));
+
+		post("/disassemble_at", (q, p) -> code.disassembleAt(p, q.required("address"), q.optional("mode"), q.optionalInt("length"), monitor));
+		post("/set_register_value", (q, p) -> code.setRegisterValue(p, q.required("register"), q.required("start"), q.required("end"), q.required("value")));
+		post("/set_comment", (q, p) -> code.setComment(p, q.required("address"), q.required("type"), q.present("text")));
+		post("/create_label", (q, p) -> code.createLabel(p, q.required("address"), q.required("name"), q.optional("namespace")));
+		post("/delete_label", (q, p) -> code.deleteLabel(p, q.required("address"), q.required("name")));
+		post("/set_function_attributes", (q, p) -> code.setFunctionAttributes(p, q.required("address"), q.optionalBool("no_return"), q.optionalBool("inline"), q.optional("calling_convention"), q.json("tags_add", STRING_LIST), q.json("tags_remove", STRING_LIST)));
+		post("/add_reference", (q, p) -> code.addReference(p, q.required("from_address"), q.required("to_address"), q.required("ref_type"), q.intParam("operand_index", 0)));
+		post("/remove_reference", (q, p) -> code.removeReference(p, q.required("from_address"), q.required("to_address"), q.intParam("operand_index", 0)));
 
 		get("/data_types", (q, p) -> dataTypes.listDataTypes(p, q.optional("filter"), q.optional("category"), q.optional("kind"), q.offset(), q.limit(100)));
 		get("/data_type", (q, p) -> dataTypes.getDataType(p, q.required("name")));

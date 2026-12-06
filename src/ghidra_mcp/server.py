@@ -56,6 +56,12 @@ WRITE_HINTS: dict[str, tuple[bool, bool]] = {
     "set_disassembly_comment": (True, True),
     "write_bytes": (True, True),
     "create_function": (False, False),
+    "disassemble_at": (False, True),
+    "set_register_value": (True, True),
+    "set_comment": (True, True),
+    "create_label": (False, False),
+    "set_function_attributes": (True, True),
+    "add_reference": (False, True),
     "add_struct_field": (False, False),
     "update_struct_field": (True, True),
     "set_enum_value": (True, True),
@@ -75,6 +81,8 @@ LARGE_OUTPUT_TOOLS = {
     "list_data_types",
     "get_data_type",
     "search_bytes",
+    "get_call_graph",
+    "list_symbols",
 }
 MAX_RESULT_SIZE_CHARS = 200_000
 
@@ -111,6 +119,8 @@ def _register(
 Result = dict[str, Any]
 
 OnConflict = Literal["error", "replace", "keep"]
+DisassemblyMode = Literal["thumb", "arm", "auto"]
+CommentKind = Literal["pre", "post", "eol", "plate", "repeatable"]
 
 
 class StructField(BaseModel):
@@ -266,7 +276,7 @@ def create_server(
     @read_tool
     def get_function_by_address(address: str) -> Result:
         """Get the function at or containing an address: name, signature, body range,
-        calling convention."""
+        calling convention, thunk/external flags, no_return, inline and tags."""
         return get("function", address=address)
 
     if gui_context:
@@ -355,6 +365,67 @@ def create_server(
         return get(
             "function_calls", address=address, direction=direction, offset=offset, limit=limit
         )
+
+    @read_tool
+    def get_call_graph(
+        address: str,
+        direction: Literal["callees", "callers"] = "callees",
+        depth: int = 2,
+        max_nodes: int = 200,
+    ) -> Result:
+        """Call graph around a function, breadth-first: the functions it calls (direction
+        "callees") or the functions that call it ("callers"), up to `depth` levels (1 to 10) and
+        `max_nodes` functions (1 to 1000). Returns `nodes` (name, address, depth from the root,
+        external, thunk) and `edges` (from caller to callee, with `cycle` true on the edge that
+        closes a cycle, recursion included; cycles are never followed twice). `truncated` is true
+        when max_nodes cut the graph; `depth_limited` is true when functions at the last level
+        have neighbors that were not followed (raise depth). Unlike get_function_calls, it
+        follows several levels but does not list call sites."""
+        return get("call_graph", address=address, direction=direction, depth=depth,
+                   max_nodes=max_nodes)
+
+    @read_tool
+    def get_function_variables(address: str) -> Result:
+        """List the variables of the function at or containing an address as the decompiler sees
+        them (the names rename_variable and set_local_variable_type use): parameters in order,
+        then locals by name. Each has name, type, size, kind ("parameter" or "local"), index
+        (parameters), storage (e.g. "Stack[-0x14]:4" or "EDI:4"), stack_offset (stack variables)
+        and register (register variables). Runs the decompiler; at most 1000 variables
+        (`truncated`)."""
+        return get("function_variables", address=address)
+
+    @read_tool
+    def list_jump_tables(address: str) -> Result:
+        """List the jump tables (switch statements) the decompiler recovered in the function at
+        or containing an address: for each, the address of the indirect jump (switch_address),
+        the case targets (`cases`: address and the case value; the default target, if listed, has
+        a null value; at most 1024, then `truncated`) and, when the decompiler reports it, where
+        the table is read from (`load_tables`: address, entry size, count). The list is empty if the function has no switch or the decompiler could not
+        resolve it. Runs the decompiler."""
+        return get("jump_tables", address=address)
+
+    # ---- Comments and symbols (read-only part) ---------------------------------------------
+
+    @read_tool
+    def get_comments(address: str) -> Result:
+        """Get the five comments at an address: pre, post, eol (end of line), plate and
+        repeatable (null when there is none). The address must be in memory."""
+        return get("comments", address=address)
+
+    @read_tool
+    def list_symbols(
+        namespace: str | None = None,
+        filter: str | None = None,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> Result:
+        """List symbols in address order: labels, functions, classes, namespaces and libraries
+        (not parameters or local variables), each with name, address, namespace, type, source
+        (USER_DEFINED, IMPORTED, ANALYSIS or DEFAULT), primary and external. `namespace` keeps
+        only the direct members of one namespace ("Global" for the global one, "A::B" for a
+        nested one; NOT_FOUND if it does not exist). `filter` is a case-insensitive substring of
+        the qualified name."""
+        return get("symbols", namespace=namespace, filter=filter, offset=offset, limit=limit)
 
     # ---- Memory ----------------------------------------------------------------------------
 
@@ -507,7 +578,10 @@ def create_server(
 
     @write_tool
     def create_function(
-        address: str, name: str | None = None, disassemble: bool = True
+        address: str,
+        name: str | None = None,
+        disassemble: bool = True,
+        mode: DisassemblyMode | None = None,
     ) -> Result:
         """Create a function at an address, for code that automatic analysis missed (typical in
         raw firmware). If there is no instruction there yet and disassemble is true, it
@@ -516,8 +590,118 @@ def create_server(
         if a function already contains the address and with DISASSEMBLY_FAILED if the bytes
         cannot be decoded as code. It does not re-run auto-analysis. Returns the new function
         (same fields as get_function_by_address) and instructions_created. Find candidate
-        addresses with disassemble_range (lines of kind "undefined")."""
-        return post("create_function", address=address, name=name, disassemble=disassemble)
+        addresses with disassemble_range (lines of kind "undefined"). On ARM, `mode` ("thumb",
+        "arm" or "auto") picks the instruction set used if it has to disassemble first (see
+        disassemble_at: a Thumb address with bit 0 set is accepted and the bit is removed);
+        without `mode` the current context applies, as before. It is ignored if code already
+        exists at the address and on other processors."""
+        return post("create_function", address=address, name=name, disassemble=disassemble,
+                    mode=mode)
+
+    @write_tool
+    def disassemble_at(
+        address: str, mode: DisassemblyMode = "auto", length: int | None = None
+    ) -> Result:
+        """Disassemble at an address, for code that automatic analysis did not reach (it does not
+        create a function: use create_function for that, or follow with it). Without `length` it
+        follows the control flow from the address; with `length` (1 to 65536) it disassembles
+        only the bytes of [address, address + length), clipped to the memory block. The memory
+        must be initialized and executable, with no defined data in the way. On ARM, `mode`
+        "thumb" or "arm" sets the TMode register for this disassembly (like the DoThumbDisassemble
+        script); "auto" keeps the current context, except that an address with bit 0 set is
+        taken as Thumb and the bit is removed (also done for mode "thumb"; "arm" refuses an odd
+        address). On other processors `mode` is ignored (mode_applied false, with a note).
+        If an instruction already starts at the address nothing changes and instructions_created
+        is 0 (CONFLICT if it was decoded in another mode than asked). Returns the address used,
+        instructions_created and the first 64 instructions."""
+        if length is not None and length < 1:
+            raise ToolError("[INVALID_PARAMETER] length must be at least 1")
+        return post("disassemble_at", address=address, mode=mode, length=length)
+
+    @write_tool
+    def set_register_value(register: str, start: str, end: str, value: str) -> Result:
+        """Set a register (typically a context register such as ARM's TMode, 0 = ARM and
+        1 = Thumb) to a value over the address range [start, end] (inclusive; both in memory).
+        `value` is a decimal or 0x-prefixed integer that must fit the register. It only records
+        the context: existing instructions are not decoded again. Use it before disassemble_at
+        or create_function to fix the mode of a region. Returns the value read back and the
+        previous value at `start`. Fails with NOT_FOUND for an unknown register."""
+        return post("set_register_value", register=register, start=start, end=end, value=value)
+
+    @write_tool
+    def set_comment(address: str, type: CommentKind, text: str) -> Result:
+        """Set the comment of one type at an address in memory: pre (above the instruction, shown
+        in the decompiler), post (below), eol (end of line), plate (header block) or repeatable
+        (also shown at references). An empty text clears it. set_decompiler_comment and
+        set_disassembly_comment are shortcuts for pre and eol; get_comments reads all five."""
+        return post("set_comment", address=address, type=type, text=text)
+
+    @write_tool
+    def create_label(address: str, name: str, namespace: str | None = None) -> Result:
+        """Create a user-defined label at an address in memory, optionally inside a namespace
+        ("A::B"; missing namespaces are created). An address can carry several labels. Fails with
+        NAME_CONFLICT if that label already exists at that address and namespace. To rename an
+        existing label or data use rename_data."""
+        return post("create_label", address=address, name=name, namespace=namespace)
+
+    @write_tool
+    def delete_label(address: str, name: str) -> Result:
+        """Delete the label called `name` (simple or qualified) at an address. Only labels: a
+        function's own symbol is refused (INVALID_PARAMETER) and an unknown name is NOT_FOUND.
+        With the same name in several namespaces at that address, give the qualified name
+        (AMBIGUOUS_NAME otherwise)."""
+        return post("delete_label", address=address, name=name)
+
+    @write_tool
+    def set_function_attributes(
+        address: str,
+        no_return: bool | None = None,
+        inline: bool | None = None,
+        calling_convention: str | None = None,
+        tags_add: list[str] | None = None,
+        tags_remove: list[str] | None = None,
+    ) -> Result:
+        """Change attributes of the function at or containing an address; only the ones you give
+        are modified (at least one is required). no_return: the function never returns (the
+        decompiler and flow analysis then stop after calls to it). inline: mark it as inline.
+        calling_convention: a name from the program's compiler spec, "default" or "unknown"
+        (INVALID_PARAMETER lists the valid ones). tags_add / tags_remove: function tags (up to 32
+        per call, 1 to 64 characters, no comma). get_function_by_address shows the result
+        (no_return, inline, tags, calling_convention); this tool returns them with `changes`,
+        the list of what actually changed."""
+        return post(
+            "set_function_attributes",
+            address=address,
+            no_return=no_return,
+            inline=inline,
+            calling_convention=calling_convention,
+            tags_add=json.dumps(tags_add) if tags_add is not None else None,
+            tags_remove=json.dumps(tags_remove) if tags_remove is not None else None,
+        )
+
+    @write_tool
+    def add_reference(
+        from_address: str, to_address: str, ref_type: str, operand_index: int = 0
+    ) -> Result:
+        """Add a user-defined memory reference from an instruction or data address (in memory,
+        at the start of its code unit) to any address (the target does not need to be mapped, e.g.
+        a peripheral register). ref_type is a Ghidra reference type name such as
+        UNCONDITIONAL_CALL, UNCONDITIONAL_JUMP, COMPUTED_CALL, DATA, READ, WRITE, READ_WRITE
+        (INVALID_PARAMETER lists them all). operand_index is the operand number, or -1 for the
+        mnemonic. Adding the same reference twice does nothing (created false); the same
+        from/to/operand with another type is a CONFLICT (remove it first). Useful to resolve
+        indirect calls and jump tables by hand. The parameters are named from_address and
+        to_address because `from` is a Python keyword."""
+        return post("add_reference", from_address=from_address, to_address=to_address,
+                    ref_type=ref_type, operand_index=operand_index)
+
+    @write_tool
+    def remove_reference(from_address: str, to_address: str, operand_index: int = 0) -> Result:
+        """Remove the memory reference identified by from_address, to_address and operand_index
+        (-1 for the mnemonic), whoever created it (analysis references included). NOT_FOUND if
+        it does not exist. List what exists with get_xrefs_from."""
+        return post("remove_reference", from_address=from_address, to_address=to_address,
+                    operand_index=operand_index)
 
     # ---- Data types (modifications) --------------------------------------------------------
 
