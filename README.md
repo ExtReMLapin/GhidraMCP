@@ -12,16 +12,17 @@ ghidraMCP is an Model Context Protocol server for allowing LLMs to autonomously 
 > [!TIP]
 > ## Quick start (Claude Code)
 >
-> **1.** Install [uv](https://docs.astral.sh/uv/) if you do not have it, then in Claude Code run:
+> **1.** Install [uv](https://docs.astral.sh/uv/) if you do not have it, then run this one line in a terminal
+> (Claude Code 2.1.275 or later):
 >
 > ```
-> /plugin marketplace add ExtReMLapin/GhidraMCP
-> /plugin install ghidra-mcp@ghidra-mcp
+> claude plugin install ghidra-mcp --marketplace ExtReMLapin/GhidraMCP
 > ```
 >
-> **2.** Restart Claude Code (or run `/reload-plugins`).
+> Or from inside Claude Code: `/plugin marketplace add ExtReMLapin/GhidraMCP`, then
+> `/plugin install ghidra-mcp@ghidra-mcp`.
 >
-> **3.** Ask Claude: **`set up ghidra-mcp`**
+> **2.** Start Claude Code (or run `/reload-plugins`) and ask: **`set up ghidra-mcp`**
 >
 > Claude first runs a read-only check and shows you what is missing: Ghidra, the right JDK (21 for
 > Ghidra 12.1.4, 25 for 12.2), and the extension for your Ghidra version. **Nothing is downloaded until
