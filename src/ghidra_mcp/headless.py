@@ -62,6 +62,10 @@ class HeadlessSession:
         self.backend = backend
         # Where open_binary() creates per-binary projects (None: temporary projects).
         self.projects_root: Path | None = None
+        # open_binary() is only offered when no binary is pinned with --binary.
+        self.dynamic = options.binary is None
+        # When not empty, open_binary() only accepts files below one of these directories.
+        self.open_roots: list[Path] = []
         self._temp_dir: Path | None = None
         self._project = None
         self._project_dir: Path | None = None

@@ -87,6 +87,15 @@ def build_parser() -> argparse.ArgumentParser:
         "(default: temporary projects, discarded on exit)",
     )
     headless.add_argument(
+        "--open-root",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="Restrict open_binary to files below DIR (repeatable). Without it, open_binary "
+        "accepts any readable file; it is only offered when --binary is not given",
+    )
+    headless.add_argument(
         "--no-analyze", action="store_true", help="Skip auto-analysis of the program"
     )
     save = headless.add_mutually_exclusive_group()
@@ -185,6 +194,11 @@ def run_headless(args: argparse.Namespace) -> None:
     if args.projects_root is not None:
         session.projects_root = args.projects_root.expanduser().resolve()
         session.projects_root.mkdir(parents=True, exist_ok=True)
+    session.open_roots = [root.expanduser().resolve() for root in args.open_root]
+    for root in session.open_roots:
+        if not root.is_dir():
+            logger.error("--open-root is not a directory: %s", root)
+            sys.exit(1)
     try:
         session.start()
     except HeadlessError as e:
