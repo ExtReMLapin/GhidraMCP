@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import logging
 import re
 import time
 from pathlib import Path
@@ -15,6 +16,9 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from ghidra_mcp.backend import BackendError, GhidraBackend
+from ghidra_mcp.schemas import output_schema_for
+
+logger = logging.getLogger("ghidra_mcp.server")
 
 CAP_GUI_CONTEXT = "gui_context"
 
@@ -113,7 +117,25 @@ def _register(
     meta = None
     if fn.__name__ in LARGE_OUTPUT_TOOLS:
         meta = {"anthropic/maxResultSizeChars": MAX_RESULT_SIZE_CHARS}
-    return mcp.tool(title=_title(fn.__name__), annotations=annotations, meta=meta)(fn)
+    registered = mcp.tool(title=_title(fn.__name__), annotations=annotations, meta=meta)(fn)
+    _publish_output_schema(mcp, fn.__name__)
+    return registered
+
+
+def _publish_output_schema(mcp: FastMCP, name: str) -> None:
+    """Gives the tool the real JSON Schema of its answer (ghidra_mcp.schemas).
+
+    Tools return a plain dict (`Result`), so FastMCP would only publish "an object". Annotating
+    them with the shapes would make FastMCP rebuild every answer through pydantic (dropping
+    unknown fields, adding the missing optional ones as null); instead the answer is kept as the
+    backend sent it and only the schema that describes it is replaced."""
+    schema = output_schema_for(name)
+    if schema is None:
+        return
+    try:
+        mcp._tool_manager.get_tool(name).fn_metadata.output_schema = schema
+    except AttributeError:  # the SDK changed its internals: keep its generic schema
+        logger.warning("Cannot set the output schema of %s with this version of the mcp SDK", name)
 
 
 Result = dict[str, Any]

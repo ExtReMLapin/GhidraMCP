@@ -11,6 +11,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from schema_check import check_output
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -30,6 +31,7 @@ PE = FIXTURES / "sample_x86_64.exe"
 def call(mcp, tool, **args):
     result = asyncio.run(mcp.call_tool(tool, args))
     if isinstance(result, tuple):
+        check_output(mcp, tool, result[1])  # the real answer must match the published schema
         return result[1]
     return json.loads(result[0].text)
 
