@@ -1,15 +1,40 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
-[![GitHub release (latest by date)](https://img.shields.io/github/v/release/LaurieWired/GhidraMCP)](https://github.com/LaurieWired/GhidraMCP/releases)
-[![GitHub stars](https://img.shields.io/github/stars/LaurieWired/GhidraMCP)](https://github.com/LaurieWired/GhidraMCP/stargazers)
-[![GitHub forks](https://img.shields.io/github/forks/LaurieWired/GhidraMCP)](https://github.com/LaurieWired/GhidraMCP/network/members)
-[![GitHub contributors](https://img.shields.io/github/contributors/LaurieWired/GhidraMCP)](https://github.com/LaurieWired/GhidraMCP/graphs/contributors)
-[![Follow @lauriewired](https://img.shields.io/twitter/follow/lauriewired?style=social)](https://twitter.com/lauriewired)
+[![GitHub stars](https://img.shields.io/github/stars/ExtReMLapin/GhidraMCP)](https://github.com/ExtReMLapin/GhidraMCP/stargazers)
+[![GitHub forks](https://img.shields.io/github/forks/ExtReMLapin/GhidraMCP)](https://github.com/ExtReMLapin/GhidraMCP/network/members)
+[![GitHub contributors](https://img.shields.io/github/contributors/ExtReMLapin/GhidraMCP)](https://github.com/ExtReMLapin/GhidraMCP/graphs/contributors)
 
 ![ghidra_MCP_logo](https://github.com/user-attachments/assets/4986d702-be3f-4697-acce-aea55cd79ad3)
 
 
 # ghidraMCP
 ghidraMCP is an Model Context Protocol server for allowing LLMs to autonomously reverse engineer applications. It exposes numerous tools from core Ghidra functionality to MCP clients.
+
+> **About this fork.** Fork of [LaurieWired/GhidraMCP](https://github.com/LaurieWired/GhidraMCP).
+> Several useful upstream PRs have been sitting open for months, so this fork merges the ones
+> that fit and adds what was missing. Tested on Windows with Ghidra 12.1.4,
+> headless. The GUI path is untouched but not tested here.
+>
+> What changes, and what you get:
+>
+> - **No Ghidra window needed.** Upstream wants the GUI open, or one binary fixed at startup.
+>   Here the server starts alone and the model calls `open_binary(path)` for each file it needs.
+>   Analysis is kept per file content, so reopening a file brings your renames back.
+>   `--open-root` limits which folders can be opened.
+> - **Read-only mode** (`--read-only`, upstream PR #189 by Alican Akyol). Removes every tool
+>   that edits the program. Useful for binaries you do not trust.
+> - **Types** (upstream PR #191 by manasghandat). Create and edit structs, unions, enums and
+>   typedefs, then apply them. Before, the model could read types but not fix them.
+> - **Raw bytes.** `search_bytes` (with `??` wildcards), `get_bytes`, `write_bytes`. Made for
+>   firmware: find a pattern, patch it, and only write if the bytes are what you expect.
+> - **Missed code.** `disassemble_range` lists code outside any function and `create_function`
+>   makes one. On raw firmware auto-analysis skips code, and there was no way to say
+>   "this is a function".
+> - **MCP metadata.** Every tool has a title and read-only/destructive hints, so a client can
+>   ask for confirmation on writes only. Tools with big outputs ask the client to keep more
+>   text inline.
+>
+> The Java extension changed too, so the upstream release zip does not have these tools. Build
+> it from this repo (see [Building from Source](#building-from-source)).
 
 https://github.com/user-attachments/assets/36080514-f227-44bd-af84-78e29ee1d7f9
 
@@ -27,15 +52,15 @@ MCP Server + Ghidra Plugin
 
 ## Prerequisites
 - Install [Ghidra](https://ghidra-sre.org) 12.1.4
-- Install [uv](https://docs.astral.sh/uv/) (or Python 3.10+ with `pip install git+https://github.com/LaurieWired/GhidraMCP`, then use `ghidra-mcp` as the command below)
+- Install [uv](https://docs.astral.sh/uv/) (or Python 3.10+ with `pip install git+https://github.com/ExtReMLapin/GhidraMCP`, then use `ghidra-mcp` as the command below)
 
 ## Ghidra
-First, download the latest [release](https://github.com/LaurieWired/GhidraMCP/releases) from this repository. This contains the Ghidra plugin and Python MCP client. Then, you can directly import the plugin into Ghidra.
+This fork has no release zip yet: build the extension first (see [Building from Source](#building-from-source)). Then import the plugin into Ghidra.
 
 1. Run Ghidra
 2. Select `File` -> `Install Extensions`
 3. Click the `+` button
-4. Select the `ghidra_12.1.4_PUBLIC_<date>_GhidraMCP.zip` from the downloaded release
+4. Select the `ghidra_12.1.4_PUBLIC_<date>_GhidraMCP.zip` you built
 5. Restart Ghidra
 6. Make sure the GhidraMCPPlugin is enabled in `File` -> `Configure` -> `Developer`
 7. *Optional*: Configure the port in Ghidra with `Edit` -> `Tool Options` -> `GhidraMCP HTTP Server`
@@ -58,7 +83,7 @@ Theoretically, any MCP client should work with ghidraMCP. Most clients accept a 
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/LaurieWired/GhidraMCP",
+        "git+https://github.com/ExtReMLapin/GhidraMCP",
         "ghidra-mcp",
         "--ghidra-server",
         "http://127.0.0.1:8080/"
@@ -73,7 +98,7 @@ The server IP and port are configurable and should be set to point to the target
 For clients that connect to a URL instead of launching a command, first run the MCP server yourself:
 
 ```
-uvx --from git+https://github.com/LaurieWired/GhidraMCP ghidra-mcp --transport streamable-http --mcp-host 127.0.0.1 --mcp-port 8081 --ghidra-server http://127.0.0.1:8080/
+uvx --from git+https://github.com/ExtReMLapin/GhidraMCP ghidra-mcp --transport streamable-http --mcp-host 127.0.0.1 --mcp-port 8081 --ghidra-server http://127.0.0.1:8080/
 ```
 
 Then add `http://127.0.0.1:8081/mcp` as a remote server in your client.
@@ -89,7 +114,7 @@ Run `MCP: Add Server` from the Command Palette, or add the following to `.vscode
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/LaurieWired/GhidraMCP",
+        "git+https://github.com/ExtReMLapin/GhidraMCP",
         "ghidra-mcp",
         "--ghidra-server",
         "http://127.0.0.1:8080/"
@@ -103,14 +128,14 @@ Run `MCP: Add Server` from the Command Palette, or add the following to `.vscode
 Run the following command:
 
 ```
-claude mcp add ghidra -- uvx --from git+https://github.com/LaurieWired/GhidraMCP ghidra-mcp --ghidra-server http://127.0.0.1:8080/
+claude mcp add ghidra -- uvx --from git+https://github.com/ExtReMLapin/GhidraMCP ghidra-mcp --ghidra-server http://127.0.0.1:8080/
 ```
 
 ## Headless (no Ghidra GUI)
 `ghidra-mcp` can also import and analyze a binary itself using [PyGhidra](https://pypi.org/project/pyghidra/), with no Ghidra GUI running. This needs Python 3.10–3.13, the GhidraMCP extension installed in Ghidra (or `--extension-jar /path/to/GhidraMCP.jar`), and `GHIDRA_INSTALL_DIR` set to your Ghidra 12.1.4 directory:
 
 ```
-uvx --python 3.13 --from "ghidra-mcp[headless] @ git+https://github.com/LaurieWired/GhidraMCP" ghidra-mcp --headless --binary /path/to/target
+uvx --python 3.13 --from "ghidra-mcp[headless] @ git+https://github.com/ExtReMLapin/GhidraMCP" ghidra-mcp --headless --binary /path/to/target
 ```
 
 Use the same command and arguments in any of the client configs above. Add `--project DIR` to keep the Ghidra project (and save changes) between runs. On macOS, build Ghidra's decompiler once with `support/gradle/gradlew buildNatives` from the Ghidra directory.
@@ -141,7 +166,7 @@ Add `--read-only` to any server command above to expose only analysis tools,
 in GUI or headless mode. For example:
 
 ```sh
-uvx --from git+https://github.com/LaurieWired/GhidraMCP ghidra-mcp --read-only --ghidra-server http://127.0.0.1:8080/
+uvx --from git+https://github.com/ExtReMLapin/GhidraMCP ghidra-mcp --read-only --ghidra-server http://127.0.0.1:8080/
 ```
 
 The rename/type/prototype/comment tools and `write_bytes` are omitted from `tools/list`.
