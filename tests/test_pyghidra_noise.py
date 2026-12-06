@@ -51,9 +51,10 @@ def log_error(logger, exc, message=MESSAGE):
 def test_the_known_jpype_error_is_dropped_and_counted(pyghidra_logger):
     logger, capture = pyghidra_logger
     noise = silence_pyghidra_property_noise()
+    before = noise.dropped  # a JVM started earlier in the session may already have counted some
     log_error(logger, AttributeError("Java slot is null. Did you mean: '__class__'?"))
     assert capture.records == []
-    assert noise.dropped == 1
+    assert noise.dropped == before + 1
 
 
 def test_other_errors_of_the_same_logger_are_kept(pyghidra_logger):
@@ -115,4 +116,4 @@ def test_the_filter_is_in_place_before_the_jvm_starts(pyghidra_logger, monkeypat
     with pytest.raises(HeadlessError, match="stop here"):
         session._start_jvm()
     assert seen["records"] == []
-    assert headless.silence_pyghidra_property_noise().dropped >= 1
+    assert headless.silence_pyghidra_property_noise().dropped >= 1  # counted, not shown
