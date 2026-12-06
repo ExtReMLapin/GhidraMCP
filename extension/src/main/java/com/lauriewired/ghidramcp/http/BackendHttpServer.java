@@ -15,12 +15,18 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import com.google.gson.reflect.TypeToken;
+import com.lauriewired.ghidramcp.core.AnalysisOperations;
+import com.lauriewired.ghidramcp.core.AnnotationOperations;
+import com.lauriewired.ghidramcp.core.AssemblerOperations;
 import com.lauriewired.ghidramcp.core.CodeOperations;
 import com.lauriewired.ghidramcp.core.DataTypeOperations;
 import com.lauriewired.ghidramcp.core.GhidraAnalysisService;
+import com.lauriewired.ghidramcp.core.InstructionOperations;
 import com.lauriewired.ghidramcp.core.McpException;
+import com.lauriewired.ghidramcp.core.MemoryMapOperations;
 import com.lauriewired.ghidramcp.core.Model.FieldSpec;
 import com.lauriewired.ghidramcp.core.ProgramProvider;
+import com.lauriewired.ghidramcp.core.UndoOperations;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
@@ -57,6 +63,12 @@ public final class BackendHttpServer {
 	private final GhidraAnalysisService service;
 	private final DataTypeOperations dataTypes;
 	private final CodeOperations code;
+	private final UndoOperations undo;
+	private final MemoryMapOperations memoryMap;
+	private final InstructionOperations instructions;
+	private final AnnotationOperations annotations;
+	private final AssemblerOperations assembler;
+	private final AnalysisOperations analysis;
 	private final Map<String, Route> routes = new LinkedHashMap<>();
 	private HttpServer server;
 	private ExecutorService executor;
@@ -66,7 +78,14 @@ public final class BackendHttpServer {
 		this.service = new GhidraAnalysisService(provider::runWrite);
 		this.dataTypes = new DataTypeOperations(provider::runWrite);
 		this.code = new CodeOperations(provider::runWrite);
+		this.undo = new UndoOperations(provider::runWrite);
+		this.memoryMap = new MemoryMapOperations(provider::runWrite);
+		this.instructions = new InstructionOperations();
+		this.annotations = new AnnotationOperations(provider::runWrite);
+		this.assembler = new AssemblerOperations(provider::runWrite);
+		this.analysis = new AnalysisOperations(provider::runWrite);
 		registerRoutes();
+		registerRoutesBatch2();
 	}
 
 	/** Starts listening on 127.0.0.1. Pass port 0 to pick a free port. */
@@ -176,6 +195,34 @@ public final class BackendHttpServer {
 		post("/rename_data_type", (q, p) -> dataTypes.renameDataType(p, q.required("name"), q.required("new_name")));
 		post("/delete_data_type", (q, p) -> dataTypes.deleteDataType(p, q.required("name")));
 		post("/apply_data_type", (q, p) -> dataTypes.applyDataType(p, q.required("address"), q.required("type"), q.bool("clear_existing", false)));
+	}
+
+	/** The second batch of reverse-engineering tools: undo, memory map, search, p-code, assembler. */
+	private void registerRoutesBatch2() {
+		TaskMonitor monitor = TaskMonitor.DUMMY;
+
+		get("/undo_status", (q, p) -> undo.status(p));
+		post("/undo", (q, p) -> undo.undo(p, q.intParam("count", 1), q.optional("expected")));
+		post("/redo", (q, p) -> undo.redo(p, q.intParam("count", 1), q.optional("expected")));
+
+		post("/create_memory_block", (q, p) -> memoryMap.createMemoryBlock(p, q.required("name"), q.required("start"), q.required("size"), q.required("permissions"), q.bool("initialized", true), q.optional("fill_byte"), q.bool("volatile", false)));
+		post("/set_block_permissions", (q, p) -> memoryMap.setBlockPermissions(p, q.required("name"), q.optional("permissions"), q.optionalBool("volatile")));
+		post("/set_image_base", (q, p) -> memoryMap.setImageBase(p, q.required("address")));
+		get("/relocations", (q, p) -> memoryMap.listRelocations(p, q.offset(), q.limit(100)));
+		get("/entry_points", (q, p) -> memoryMap.listEntryPoints(p, q.offset(), q.limit(100)));
+
+		get("/search_instructions", (q, p) -> instructions.searchInstructions(p, q.optional("mnemonic"), q.optional("operand_regex"), q.optional("scalar"), q.optional("start"), q.optional("end"), q.offset(), q.limit(100)));
+		get("/pcode", (q, p) -> instructions.getPcode(p, q.required("address"), q.optional("level"), monitor));
+
+		get("/bookmarks", (q, p) -> annotations.listBookmarks(p, q.optional("type"), q.optional("category"), q.offset(), q.limit(100)));
+		post("/set_bookmark", (q, p) -> annotations.setBookmark(p, q.required("address"), q.required("type"), q.optional("category"), q.present("comment")));
+		post("/delete_bookmark", (q, p) -> annotations.deleteBookmark(p, q.required("address"), q.required("type"), q.optional("category")));
+		get("/equates", (q, p) -> annotations.listEquates(p, q.optional("address"), q.offset(), q.limit(100)));
+		post("/set_equate", (q, p) -> annotations.setEquate(p, q.required("address"), q.intParam("operand_index", 0), q.required("name"), q.required("value")));
+		post("/clear_equate", (q, p) -> annotations.clearEquate(p, q.required("address"), q.intParam("operand_index", 0), q.optional("name")));
+
+		post("/assemble_at", (q, p) -> assembler.assembleAt(p, q.required("address"), q.required("instruction"), q.bool("dry_run", true), q.optional("expected"), q.optional("mode"), monitor));
+		post("/reanalyze", (q, p) -> analysis.reanalyze(p, q.optional("start"), q.optional("end"), q.intParam("timeout_seconds", AnalysisOperations.DEFAULT_TIMEOUT_SECONDS), "gui".equals(provider.mode())));
 	}
 
 	private void get(String path, Handler handler) {
