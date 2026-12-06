@@ -17,6 +17,7 @@ import java.util.concurrent.Executors;
 import com.google.gson.reflect.TypeToken;
 import com.lauriewired.ghidramcp.core.CodeOperations;
 import com.lauriewired.ghidramcp.core.DataTypeOperations;
+import com.lauriewired.ghidramcp.core.EmulationOperations;
 import com.lauriewired.ghidramcp.core.GhidraAnalysisService;
 import com.lauriewired.ghidramcp.core.McpException;
 import com.lauriewired.ghidramcp.core.Model.FieldSpec;
@@ -57,6 +58,7 @@ public final class BackendHttpServer {
 	private final GhidraAnalysisService service;
 	private final DataTypeOperations dataTypes;
 	private final CodeOperations code;
+	private final EmulationOperations emulation = new EmulationOperations();
 	private final Map<String, Route> routes = new LinkedHashMap<>();
 	private HttpServer server;
 	private ExecutorService executor;
@@ -156,6 +158,8 @@ public final class BackendHttpServer {
 		post("/set_function_attributes", (q, p) -> code.setFunctionAttributes(p, q.required("address"), q.optionalBool("no_return"), q.optionalBool("inline"), q.optional("calling_convention"), q.json("tags_add", STRING_LIST), q.json("tags_remove", STRING_LIST)));
 		post("/add_reference", (q, p) -> code.addReference(p, q.required("from_address"), q.required("to_address"), q.required("ref_type"), q.intParam("operand_index", 0)));
 		post("/remove_reference", (q, p) -> code.removeReference(p, q.required("from_address"), q.required("to_address"), q.intParam("operand_index", 0)));
+
+		post("/emulate_function", (q, p) -> emulation.emulateFunction(p, EmulationRequest.params(q)));
 
 		get("/data_types", (q, p) -> dataTypes.listDataTypes(p, q.optional("filter"), q.optional("category"), q.optional("kind"), q.offset(), q.limit(100)));
 		get("/data_type", (q, p) -> dataTypes.getDataType(p, q.required("name")));
