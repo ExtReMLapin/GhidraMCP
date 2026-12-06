@@ -16,21 +16,29 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ghidra: [ "12.1.4", "12.2" ]
+        # java and gradle are what each Ghidra requires (application.java.min and
+        # application.gradle.min in its Ghidra/application.properties); a step below checks it.
+        include:
+          - ghidra: "12.1.4"
+            java: "21"
+            gradle: "8.14"
+          - ghidra: "12.2"
+            java: "25"
+            gradle: "9.1.0"
 
     steps:
     - uses: actions/checkout@v7
 
-    - name: Set up JDK 21
+    - name: Set up JDK ${{ matrix.java }}
       uses: actions/setup-java@v6
       with:
-        java-version: '21'
+        java-version: ${{ matrix.java }}
         distribution: 'temurin'
 
-    - name: Set up Gradle
+    - name: Set up Gradle ${{ matrix.gradle }}
       uses: gradle/actions/setup-gradle@v6
       with:
-        gradle-version: '8.14'
+        gradle-version: ${{ matrix.gradle }}
 
     - name: Set up uv
       uses: astral-sh/setup-uv@v10.4.2
@@ -47,6 +55,16 @@ jobs:
         echo "${digest#sha256:}  ghidra.zip" | sha256sum -c -
         7z x -bd ghidra.zip
         echo "GHIDRA_INSTALL_DIR=$(ls -d "$PWD"/ghidra_*_PUBLIC | head -n 1)" >> "$GITHUB_ENV"
+
+    - name: Matrix matches what this Ghidra requires
+      run: |
+        props="$GHIDRA_INSTALL_DIR/Ghidra/application.properties"
+        need_java=$(grep '^application.java.min=' "$props" | cut -d= -f2 | tr -d '[:space:]')
+        need_gradle=$(grep '^application.gradle.min=' "$props" | cut -d= -f2 | tr -d '[:space:]')
+        echo "Ghidra requires JDK >= $need_java and Gradle >= $need_gradle"
+        echo "Matrix uses JDK ${{ matrix.java }} and Gradle ${{ matrix.gradle }}"
+        dpkg --compare-versions "${{ matrix.java }}" ge "$need_java" || { echo "JDK ${{ matrix.java }} is older than the required $need_java" >&2; exit 1; }
+        dpkg --compare-versions "${{ matrix.gradle }}" ge "$need_gradle" || { echo "Gradle ${{ matrix.gradle }} is older than the required $need_gradle" >&2; exit 1; }
 
     - name: Build Ghidra extension
       working-directory: extension
