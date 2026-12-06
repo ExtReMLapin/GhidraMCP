@@ -63,3 +63,9 @@ def fake_backend():
     fake = FakeBackend()
     yield fake
     fake.close()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_ghidra_mcp_home(tmp_path_factory, monkeypatch):
+    """Never read the real ~/.ghidra-mcp/config.json (written by `ghidra-mcp setup`)."""
+    monkeypatch.setenv("GHIDRA_MCP_HOME", str(tmp_path_factory.mktemp("ghidra-mcp-home")))
