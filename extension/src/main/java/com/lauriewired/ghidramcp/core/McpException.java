@@ -60,6 +60,11 @@ public class McpException extends RuntimeException {
 		return new McpException("NAME_CONFLICT", 409, message);
 	}
 
+	/** A compare-and-swap style precondition (such as write_bytes' expected bytes) did not hold. */
+	public static McpException mismatch(String message) {
+		return new McpException("CONFLICT", 409, message);
+	}
+
 	public static McpException unsupported(String message) {
 		return new McpException("UNSUPPORTED", 501, message);
 	}
