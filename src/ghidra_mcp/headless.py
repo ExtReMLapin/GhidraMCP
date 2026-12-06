@@ -23,6 +23,48 @@ RESTRICTED_EXTENSIONS_PROPERTY = "ghidra.extensions.classpath.restricted"
 NO_PROGRAM_MESSAGE = "No binary is open yet. Call open_binary(path) first."
 
 
+class PropertyHookNoiseFilter(logging.Filter):
+    """Drops one known, harmless error of PyGhidra's `pyghidra.properties` logger, nothing else.
+
+    With JPype 1.8 (what `uvx` resolves; uv.lock pins 1.5.2, and 1.7.1 is clean too) PyGhidra's
+    hook that adds property shortcuts to Java classes (`__jclass_init__`) runs for about 60
+    core classes (java.lang.Object, String, Class...) before the class's `class_` slot exists, and
+    logs "Failed to add property customizations for <java class ...>" with a traceback ending in
+    `AttributeError: Java slot is null`. Measured with PyGhidra 3.2.0 and JPype 1.5.2, 1.7.1 and
+    1.8.1: the classes behave the same afterwards (the same properties work), so only the log is
+    lost. A record is dropped only if it comes from that logger, has that message and carries
+    that exception; any other error from the logger is still shown."""
+
+    LOGGER = "pyghidra.properties"
+    MESSAGE = "Failed to add property customizations for"
+    ERROR = "Java slot is null"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dropped = 0
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.name != self.LOGGER or not str(record.msg).startswith(self.MESSAGE):
+            return True
+        exc = record.exc_info[1] if record.exc_info else None
+        if isinstance(exc, AttributeError) and self.ERROR in str(exc):
+            self.dropped += 1
+            return False
+        return True
+
+
+def silence_pyghidra_property_noise() -> PropertyHookNoiseFilter:
+    """Installs PropertyHookNoiseFilter on the `pyghidra.properties` logger (once). Must be done
+    before the JVM starts: that is when the hook runs."""
+    logger_ = logging.getLogger(PropertyHookNoiseFilter.LOGGER)
+    for existing in logger_.filters:
+        if isinstance(existing, PropertyHookNoiseFilter):
+            return existing
+    noise = PropertyHookNoiseFilter()
+    logger_.addFilter(noise)
+    return noise
+
+
 class HeadlessError(RuntimeError):
     pass
 
@@ -269,6 +311,7 @@ class HeadlessSession:
                 "(or uvx --from 'ghidra-mcp[headless]' ...)"
             ) from e
 
+        noise = silence_pyghidra_property_noise()
         launcher = HeadlessPyGhidraLauncher(install_dir=self.options.ghidra_install_dir)
         jar = self._explicit_extension_jar()
         if jar is not None:
@@ -278,6 +321,8 @@ class HeadlessSession:
             launcher.add_class_files(str(jar))
         logger.info("Starting Ghidra from %s", launcher.install_dir)
         launcher.start()
+        if noise.dropped:
+            logger.debug("Ignored %d known PyGhidra/JPype property-hook errors", noise.dropped)
 
         import jpype
 
