@@ -1,0 +1,14 @@
+{
+  "name": "ghidra-mcp",
+  "owner": { "name": "ExtReMLapin" },
+  "description": "Ghidra MCP server that runs headless: no Ghidra window to open, Claude imports and analyzes the binaries itself.",
+  "plugins": [
+    {
+      "name": "ghidra-mcp",
+      "source": "./plugin",
+      "description": "Ghidra reverse-engineering tools for Claude, headless. Ask Claude to \"set up ghidra-mcp\" and it checks your machine, then installs what is missing after you say yes.",
+      "category": "development",
+      "homepage": "https://github.com/ExtReMLapin/GhidraMCP"
+    }
+  ]
+}

@@ -9,6 +9,28 @@
 # ghidraMCP
 ghidraMCP is an Model Context Protocol server for allowing LLMs to autonomously reverse engineer applications. It exposes numerous tools from core Ghidra functionality to MCP clients.
 
+> [!TIP]
+> ## Quick start (Claude Code)
+>
+> **1.** Install [uv](https://docs.astral.sh/uv/) if you do not have it, then in Claude Code run:
+>
+> ```
+> /plugin marketplace add ExtReMLapin/GhidraMCP
+> /plugin install ghidra-mcp@ghidra-mcp
+> ```
+>
+> **2.** Restart Claude Code (or run `/reload-plugins`).
+>
+> **3.** Ask Claude: **`set up ghidra-mcp`**
+>
+> Claude first runs a read-only check and shows you what is missing: Ghidra, the right JDK (21 for
+> Ghidra 12.1.4, 25 for 12.2), and the extension for your Ghidra version. **Nothing is downloaded until
+> you say yes.** Every download is checked against a checksum published by GitHub or Adoptium, and the
+> install stops at the first error.
+>
+> Not on Claude Code, or you prefer to do it yourself: see [Installation](#installation). The same
+> setup works from a terminal: `uvx --python 3.13 --from "ghidra-mcp[headless] @ git+https://github.com/ExtReMLapin/GhidraMCP" ghidra-mcp setup check`.
+
 > **About this fork.** Fork of [LaurieWired/GhidraMCP](https://github.com/LaurieWired/GhidraMCP).
 > Several useful upstream PRs have been sitting open for months, so this fork merges the ones
 > that fit and adds what was missing. Tested on Windows with Ghidra 12.1.4,
