@@ -11,7 +11,9 @@ import java.util.regex.Pattern;
 
 import com.lauriewired.ghidramcp.core.Model.*;
 
+import ghidra.app.cmd.disassemble.DisassembleCommand;
 import ghidra.app.cmd.function.ApplyFunctionSignatureCmd;
+import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.app.cmd.function.FunctionRenameOption;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileResults;
@@ -19,6 +21,8 @@ import ghidra.app.services.DataTypeQueryService;
 import ghidra.app.util.parser.FunctionSignatureParser;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressIterator;
+import ghidra.program.model.address.AddressOverflowException;
+import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.DataTypeConflictHandler;
 import ghidra.program.model.data.DataTypeManager;
@@ -49,6 +53,8 @@ public class GhidraAnalysisService {
 	public static final int MAX_DECOMPILE_CHARS = 200_000;
 	public static final int MAX_READ_LENGTH = 4096;
 	private static final int MAX_ENTRY_POINTS = 32;
+	public static final int MAX_DISASSEMBLY_RANGE = 65_536;
+	private static final int UNDEFINED_BYTES_PER_LINE = 16;
 
 	private static final Map<String, String> TYPE_ALIASES = Map.ofEntries(
 		Map.entry("dword", "uint"), Map.entry("word", "ushort"), Map.entry("qword", "ulonglong"),
@@ -258,6 +264,126 @@ public class GhidraAnalysisService {
 				ins.toString(), listing.getComment(CommentType.EOL, ins.getAddress())));
 		}
 		return page.build();
+	}
+
+	/**
+	 * Lists the code units of the half-open range [start, end) (or start + length), whether or not
+	 * they belong to a function: instructions, defined data, and runs of undefined bytes (at most
+	 * 16 per line). A code unit that contains {@code start} is listed from its own first byte.
+	 * Addresses without memory are skipped. Does not modify the program.
+	 */
+	public Page<CodeLine> disassembleRange(Program program, String start, String end,
+			Integer length, int offset, int limit) {
+		boolean hasEnd = end != null && !end.isBlank();
+		if (hasEnd == (length != null)) {
+			throw McpException.invalidParameter("Give exactly one of 'end' or 'length'");
+		}
+		Address from = parseAddress(program, start);
+		Address last;
+		if (length != null) {
+			if (length < 1) {
+				throw McpException.invalidParameter("length must be at least 1 (got " + length + ")");
+			}
+			rangeTooLarge(length);
+			try {
+				last = from.addNoWrap(length - 1L);
+			}
+			catch (AddressOverflowException e) {
+				throw McpException.invalidParameter(
+					"start + length goes past the end of the address space");
+			}
+		}
+		else {
+			Address to = parseAddress(program, end);
+			if (!to.getAddressSpace().equals(from.getAddressSpace())) {
+				throw McpException.invalidParameter(
+					"start and end must be in the same address space");
+			}
+			if (to.compareTo(from) <= 0) {
+				throw McpException.invalidParameter("end must be greater than start (end is exclusive)");
+			}
+			rangeTooLarge(to.subtract(from));
+			last = to.previous();
+		}
+		if (!program.getMemory().contains(from)) {
+			throw McpException.notFound("No memory at " + from);
+		}
+
+		Listing listing = program.getListing();
+		CodeUnit containing = listing.getCodeUnitContaining(from);
+		Address first = containing != null ? containing.getMinAddress() : from;
+		Page.Builder<CodeLine> page = new Page.Builder<>(offset, limit);
+		CodeUnitIterator it = listing.getCodeUnits(new AddressSet(first, last), true);
+		Address runStart = null;
+		int runLength = 0;
+		while (it.hasNext()) {
+			CodeUnit cu = it.next();
+			boolean undefined = cu instanceof Data d && !d.isDefined();
+			if (undefined && runStart != null && cu.getMinAddress().equals(runStart.add(runLength))) {
+				runLength += cu.getLength();
+				continue;
+			}
+			if (runStart != null) {
+				offerUndefinedRun(page, program, runStart, runLength);
+				runStart = null;
+			}
+			if (undefined) {
+				runStart = cu.getMinAddress();
+				runLength = cu.getLength();
+			}
+			else {
+				page.offer(() -> codeLine(listing, cu));
+			}
+		}
+		if (runStart != null) {
+			offerUndefinedRun(page, program, runStart, runLength);
+		}
+		return page.build();
+	}
+
+	private static void rangeTooLarge(long size) {
+		if (size > MAX_DISASSEMBLY_RANGE) {
+			throw McpException.invalidParameter("Range too large: " + size + " bytes (maximum " +
+				MAX_DISASSEMBLY_RANGE + "); list it in several calls using offset/limit or a " +
+				"smaller range");
+		}
+	}
+
+	private static void offerUndefinedRun(Page.Builder<CodeLine> page, Program program,
+			Address runStart, int runLength) {
+		for (int done = 0; done < runLength; done += UNDEFINED_BYTES_PER_LINE) {
+			Address at = runStart.add(done);
+			int n = Math.min(UNDEFINED_BYTES_PER_LINE, runLength - done);
+			page.offer(() -> {
+				Memory memory = program.getMemory();
+				StringBuilder hex = new StringBuilder(n * 2);
+				for (int i = 0; i < n; i++) {
+					try {
+						hex.append(String.format("%02x", memory.getByte(at.add(i)) & 0xff));
+					}
+					catch (MemoryAccessException e) {
+						hex.append("??");
+					}
+				}
+				return new CodeLine(str(at), "undefined", n, hex.toString(), "??",
+					program.getListing().getComment(CommentType.EOL, at));
+			});
+		}
+	}
+
+	private static CodeLine codeLine(Listing listing, CodeUnit cu) {
+		String bytes;
+		try {
+			bytes = hexString(cu.getBytes());
+		}
+		catch (MemoryAccessException e) {
+			bytes = "??".repeat(cu.getLength());
+		}
+		boolean instruction = cu instanceof Instruction;
+		String text = instruction ? cu.toString()
+				: (cu.getMnemonicString() + " " + ((Data) cu).getDefaultValueRepresentation()).trim();
+		return new CodeLine(str(cu.getMinAddress()), instruction ? "instruction" : "data",
+			cu.getLength(), bytes, text, listing.getComment(CommentType.EOL, cu.getMinAddress()));
 	}
 
 	// ------------------------------------------------------------------------------------------
@@ -610,6 +736,78 @@ public class GhidraAnalysisService {
 		});
 	}
 
+	/**
+	 * Creates a function at an address (body deduced from the control flow), disassembling from
+	 * there first if there is no instruction yet. Never starts auto-analysis. All or nothing: the
+	 * whole operation is one transaction.
+	 */
+	public FunctionCreated createFunction(Program program, String address, String name,
+			boolean disassemble, TaskMonitor monitor) {
+		Address addr = parseAddress(program, address);
+		if (name != null && (name.isBlank() || SymbolUtilities.containsInvalidChars(name))) {
+			throw McpException.invalidParameter("Invalid function name: '" + name + "'");
+		}
+		FunctionManager fm = program.getFunctionManager();
+		Function existing = fm.getFunctionContaining(addr);
+		if (existing != null) {
+			throw McpException.conflict("A function already exists " +
+				(existing.getEntryPoint().equals(addr) ? "at " : "containing ") + addr + ": " +
+				existing.getName(true) + " @ " + existing.getEntryPoint());
+		}
+		MemoryBlock block = program.getMemory().getBlock(addr);
+		if (block == null) {
+			throw McpException.notFound("No memory at " + addr);
+		}
+		Listing listing = program.getListing();
+		boolean needsDisassembly = listing.getInstructionAt(addr) == null;
+		if (needsDisassembly) {
+			if (listing.getInstructionContaining(addr) != null) {
+				throw McpException.disassemblyFailed(
+					addr + " is in the middle of an instruction; use the instruction's first address");
+			}
+			if (!disassemble) {
+				throw McpException.disassemblyFailed(
+					"No instruction at " + addr + " and disassemble is false");
+			}
+			if (!block.isInitialized()) {
+				throw McpException.disassemblyFailed("Memory block " + block.getName() +
+					" is not initialized: there are no bytes to disassemble at " + addr);
+			}
+			if (!block.isExecute()) {
+				throw McpException.disassemblyFailed("Memory block " + block.getName() + " (" +
+					permissions(block) + ") is not executable: cannot disassemble at " + addr);
+			}
+			if (listing.getDefinedDataContaining(addr) != null) {
+				throw McpException.disassemblyFailed(
+					"Defined data exists at " + addr + "; it must be cleared before disassembling");
+			}
+		}
+		return transactions.write(program, "Create function", () -> {
+			int created = 0;
+			if (needsDisassembly) {
+				DisassembleCommand dis = new DisassembleCommand(addr, null, true);
+				boolean done = dis.applyTo(program, monitor);
+				if (!done || listing.getInstructionAt(addr) == null) {
+					String why = dis.getStatusMsg();
+					throw McpException.disassemblyFailed("Could not disassemble at " + addr +
+						(why != null && !why.isBlank() ? ": " + why : ": no valid instruction"));
+				}
+				created = count(listing.getInstructions(dis.getDisassembledAddressSet(), true));
+			}
+			CreateFunctionCmd cmd = new CreateFunctionCmd(null, addr, null, SourceType.USER_DEFINED);
+			if (!cmd.applyTo(program, monitor) || cmd.getFunction() == null) {
+				String why = cmd.getStatusMsg();
+				throw McpException.failed("Could not create a function at " + addr +
+					(why != null && !why.isBlank() ? ": " + why : ""));
+			}
+			Function f = cmd.getFunction();
+			if (name != null) {
+				f.setName(name, SourceType.USER_DEFINED);
+			}
+			return new FunctionCreated(info(f), created);
+		});
+	}
+
 	// ------------------------------------------------------------------------------------------
 	// Helpers
 	// ------------------------------------------------------------------------------------------
@@ -857,16 +1055,19 @@ public class GhidraAnalysisService {
 
 	private static String hexBytes(Instruction ins) {
 		try {
-			byte[] bytes = ins.getBytes();
-			StringBuilder sb = new StringBuilder(bytes.length * 2);
-			for (byte b : bytes) {
-				sb.append(String.format("%02x", b & 0xff));
-			}
-			return sb.toString();
+			return hexString(ins.getBytes());
 		}
 		catch (MemoryAccessException e) {
 			return null;
 		}
+	}
+
+	private static String hexString(byte[] bytes) {
+		StringBuilder sb = new StringBuilder(bytes.length * 2);
+		for (byte b : bytes) {
+			sb.append(String.format("%02x", b & 0xff));
+		}
+		return sb.toString();
 	}
 
 	private static String str(Address addr) {

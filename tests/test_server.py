@@ -72,6 +72,8 @@ WRITE_CALLS = [
 ]
 
 
+# Not in WRITE_CALLS: the boolean `disassemble` is sent as text, see test_create_function_*.
+CODE_WRITE_TOOLS = {"create_function"}
 DATA_TYPE_READ_TOOLS = {"list_data_types", "get_data_type", "list_data_type_categories"}
 DATA_TYPE_WRITE_TOOLS = {
     "define_c_types", "create_struct", "create_union", "create_enum", "create_typedef",
@@ -86,8 +88,9 @@ def test_read_only_hides_only_modification_tools(capabilities):
     backend = GhidraBackend("http://127.0.0.1:1/")
     writable = tool_names(create_server(backend, capabilities=capabilities))
     readonly = tool_names(create_server(backend, capabilities=capabilities, read_only=True))
-    assert writable - readonly == {name for name, _ in WRITE_CALLS} | DATA_TYPE_WRITE_TOOLS
+    assert writable - readonly == {name for name, _ in WRITE_CALLS} | DATA_TYPE_WRITE_TOOLS | CODE_WRITE_TOOLS
     assert DATA_TYPE_READ_TOOLS <= readonly
+    assert "disassemble_range" in readonly
     assert readonly <= writable
 
 
@@ -150,3 +153,50 @@ def test_struct_field_edits_require_field_identity():
         asyncio.run(mcp.call_tool("update_struct_field", {"name": "a", "new_name": "b"}))
     with pytest.raises(ToolError, match="MISSING_PARAMETER"):
         asyncio.run(mcp.call_tool("delete_struct_field", {"name": "a"}))
+
+
+def test_disassemble_range_passes_parameters_and_is_read_only(fake_backend):
+    page = {"items": [], "offset": 0, "limit": 500, "total": 0, "has_more": False}
+    fake_backend.ok("/disassemble_range", page)
+    mcp = create_server(GhidraBackend(fake_backend.url), read_only=True)
+    assert call(mcp, "disassemble_range", start="0x1000", end="0x1010") == page
+    assert call(mcp, "disassemble_range", start="0x1000", length=16, offset=2, limit=7) == page
+    assert fake_backend.requests == [
+        ("GET", "/disassemble_range", {"start": "0x1000", "end": "0x1010", "offset": "0", "limit": "500"}),
+        ("GET", "/disassemble_range", {"start": "0x1000", "length": "16", "offset": "2", "limit": "7"}),
+    ]
+
+
+@pytest.mark.parametrize("args", [{}, {"end": "0x1010", "length": 16}])
+def test_disassemble_range_requires_exactly_one_of_end_and_length(fake_backend, args):
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    with pytest.raises(ToolError, match="INVALID_PARAMETER"):
+        asyncio.run(mcp.call_tool("disassemble_range", {"start": "0x1000", **args}))
+    assert fake_backend.requests == []
+
+
+def test_create_function_passes_parameters(fake_backend):
+    created = {"function": {"name": "fresh", "address": "00401000"}, "instructions_created": 3}
+    fake_backend.ok("/create_function", created)
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    assert call(mcp, "create_function", address="0x401000") == created
+    assert fake_backend.requests[-1] == ("POST", "/create_function",
+                                         {"address": "0x401000", "disassemble": "True"})
+    call(mcp, "create_function", address="0x401000", name="fresh", disassemble=False)
+    assert fake_backend.requests[-1] == ("POST", "/create_function", {
+        "address": "0x401000", "name": "fresh", "disassemble": "False"})
+
+
+def test_create_function_is_refused_in_read_only_mode(fake_backend):
+    fake_backend.ok("/create_function", {})
+    mcp = create_server(GhidraBackend(fake_backend.url), read_only=True)
+    with pytest.raises(ToolError, match="Unknown tool"):
+        asyncio.run(mcp.call_tool("create_function", {"address": "0x401000"}))
+    assert fake_backend.requests == []
+
+
+def test_create_function_error_is_a_tool_error(fake_backend):
+    fake_backend.fail("/create_function", 409, "NAME_CONFLICT", "A function already exists at 00401000")
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    with pytest.raises(ToolError, match="NAME_CONFLICT"):
+        asyncio.run(mcp.call_tool("create_function", {"address": "0x401000"}))
