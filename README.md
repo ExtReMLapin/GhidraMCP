@@ -51,16 +51,16 @@ MCP Server + Ghidra Plugin
 # Installation
 
 ## Prerequisites
-- Install [Ghidra](https://ghidra-sre.org) 12.1.4
+- Install [Ghidra](https://ghidra-sre.org) 12.1.4 or 12.2. The extension has to be built for the Ghidra version you run: each release ships one zip per version
 - Install [uv](https://docs.astral.sh/uv/) (or Python 3.10+ with `pip install git+https://github.com/ExtReMLapin/GhidraMCP`, then use `ghidra-mcp` as the command below)
 
 ## Ghidra
-This fork has no release zip yet: build the extension first (see [Building from Source](#building-from-source)). Then import the plugin into Ghidra.
+Download the zip that matches your Ghidra version from the [releases](https://github.com/ExtReMLapin/GhidraMCP/releases) of this fork, or build it yourself (see [Building from Source](#building-from-source)). Then import the plugin into Ghidra.
 
 1. Run Ghidra
 2. Select `File` -> `Install Extensions`
 3. Click the `+` button
-4. Select the `ghidra_12.1.4_PUBLIC_<date>_GhidraMCP.zip` you built
+4. Select the `ghidra_<version>_PUBLIC_<date>_GhidraMCP.zip` that matches your Ghidra
 5. Restart Ghidra
 6. Make sure the GhidraMCPPlugin is enabled in `File` -> `Configure` -> `Developer`
 7. *Optional*: Configure the port in Ghidra with `Edit` -> `Tool Options` -> `GhidraMCP HTTP Server`
@@ -214,7 +214,7 @@ uvx --from git+https://github.com/ExtReMLapin/GhidraMCP "ghidra-mcp[headless]" g
 - Opening another binary saves the current one, except when its analysis was interrupted.
 
 # Building from Source
-1. Set `GHIDRA_INSTALL_DIR` to your Ghidra 12.1.4 directory
+1. Set `GHIDRA_INSTALL_DIR` to your Ghidra directory (12.1.4 or 12.2). The zip is built for that version
 2. Build the extension with Gradle (Java 21) by running:
 
 `cd extension && $GHIDRA_INSTALL_DIR/support/gradle/gradlew buildExtension`
