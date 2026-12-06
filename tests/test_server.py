@@ -75,6 +75,15 @@ WRITE_CALLS = [
 
 # Not in WRITE_CALLS: the boolean `disassemble` is sent as text, see test_create_function_*.
 CODE_WRITE_TOOLS = {"create_function"}
+# Reverse-engineering tools added on top of the data type and byte tools.
+RE_WRITE_TOOLS = {
+    "disassemble_at", "set_register_value", "set_comment", "create_label", "delete_label",
+    "set_function_attributes", "add_reference", "remove_reference",
+}
+RE_READ_TOOLS = {
+    "get_comments", "list_symbols", "get_call_graph", "get_function_variables",
+    "list_jump_tables",
+}
 DATA_TYPE_READ_TOOLS = {"list_data_types", "get_data_type", "list_data_type_categories"}
 DATA_TYPE_WRITE_TOOLS = {
     "define_c_types", "create_struct", "create_union", "create_enum", "create_typedef",
@@ -89,8 +98,11 @@ def test_read_only_hides_only_modification_tools(capabilities):
     backend = GhidraBackend("http://127.0.0.1:1/")
     writable = tool_names(create_server(backend, capabilities=capabilities))
     readonly = tool_names(create_server(backend, capabilities=capabilities, read_only=True))
-    assert writable - readonly == {name for name, _ in WRITE_CALLS} | DATA_TYPE_WRITE_TOOLS | CODE_WRITE_TOOLS
+    assert writable - readonly == (
+        {name for name, _ in WRITE_CALLS} | DATA_TYPE_WRITE_TOOLS | CODE_WRITE_TOOLS | RE_WRITE_TOOLS
+    )
     assert DATA_TYPE_READ_TOOLS <= readonly
+    assert RE_READ_TOOLS <= readonly
     assert "disassemble_range" in readonly
     assert readonly <= writable
 
@@ -286,3 +298,193 @@ def test_create_function_error_is_a_tool_error(fake_backend):
     mcp = create_server(GhidraBackend(fake_backend.url))
     with pytest.raises(ToolError, match="NAME_CONFLICT"):
         asyncio.run(mcp.call_tool("create_function", {"address": "0x401000"}))
+
+
+# ---- Reverse-engineering tools --------------------------------------------------------------
+
+
+def test_create_function_forwards_mode_only_when_given(fake_backend):
+    fake_backend.ok("/create_function", {"function": {}, "instructions_created": 1})
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    call(mcp, "create_function", address="0x1001", mode="thumb")
+    assert fake_backend.requests[-1] == ("POST", "/create_function", {
+        "address": "0x1001", "disassemble": "True", "mode": "thumb"})
+    with pytest.raises(ToolError):
+        asyncio.run(mcp.call_tool("create_function", {"address": "0x1001", "mode": "mips"}))
+    assert len(fake_backend.requests) == 1
+
+
+def test_disassemble_at_forwards_parameters(fake_backend):
+    result = {"address": "00001000", "mode": "thumb", "mode_applied": True, "note": None,
+              "instructions_created": 2, "instructions": [], "truncated": False}
+    fake_backend.ok("/disassemble_at", result)
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    assert call(mcp, "disassemble_at", address="0x1001", mode="thumb", length=8) == result
+    assert fake_backend.requests[-1] == ("POST", "/disassemble_at", {
+        "address": "0x1001", "mode": "thumb", "length": "8"})
+    call(mcp, "disassemble_at", address="0x1000")
+    assert fake_backend.requests[-1] == ("POST", "/disassemble_at", {
+        "address": "0x1000", "mode": "auto"})
+
+
+@pytest.mark.parametrize("args", [{"mode": "mips"}, {"length": 0}, {"length": -4}])
+def test_disassemble_at_rejects_bad_arguments_before_backend(fake_backend, args):
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    with pytest.raises(ToolError):
+        asyncio.run(mcp.call_tool("disassemble_at", {"address": "0x1000", **args}))
+    assert fake_backend.requests == []
+
+
+def test_set_register_value_forwards_parameters(fake_backend):
+    fake_backend.ok("/set_register_value", {"register": "TMode", "value": "0x1"})
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    assert call(mcp, "set_register_value", register="TMode", start="0x0", end="0xff",
+                value="1") == {"register": "TMode", "value": "0x1"}
+    assert fake_backend.requests == [("POST", "/set_register_value", {
+        "register": "TMode", "start": "0x0", "end": "0xff", "value": "1"})]
+
+
+def test_comment_tools_forward_parameters(fake_backend):
+    comments = {"address": "00401000", "pre": None, "post": None, "eol": "x", "plate": None,
+                "repeatable": None}
+    fake_backend.ok("/comments", comments)
+    fake_backend.ok("/set_comment", {"address": "00401000", "comment_type": "PLATE", "comment": "hi"})
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    assert call(mcp, "get_comments", address="0x401000") == comments
+    call(mcp, "set_comment", address="0x401000", type="plate", text="hi")
+    call(mcp, "set_comment", address="0x401000", type="eol", text="")
+    assert fake_backend.requests[:2] == [
+        ("GET", "/comments", {"address": "0x401000"}),
+        ("POST", "/set_comment", {"address": "0x401000", "type": "plate", "text": "hi"}),
+    ]
+    # An empty text (clears the comment) is sent; the fake server's form parser drops empty values.
+    method, path, params = fake_backend.requests[2]
+    assert (method, path) == ("POST", "/set_comment")
+    assert params["address"] == "0x401000" and params["type"] == "eol"
+    assert params.get("text", "") == ""
+
+
+def test_set_comment_rejects_unknown_type_before_backend(fake_backend):
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    with pytest.raises(ToolError):
+        asyncio.run(mcp.call_tool("set_comment", {"address": "0x1", "type": "header", "text": "x"}))
+    assert fake_backend.requests == []
+
+
+def test_list_symbols_forwards_parameters_and_defaults(fake_backend):
+    page = {"items": [], "offset": 0, "limit": 100, "total": 0, "has_more": False}
+    fake_backend.ok("/symbols", page)
+    mcp = create_server(GhidraBackend(fake_backend.url), read_only=True)
+    assert call(mcp, "list_symbols") == page
+    call(mcp, "list_symbols", namespace="A::B", filter="x", offset=3, limit=7)
+    assert fake_backend.requests == [
+        ("GET", "/symbols", {"offset": "0", "limit": "100"}),
+        ("GET", "/symbols", {"namespace": "A::B", "filter": "x", "offset": "3", "limit": "7"}),
+    ]
+
+
+def test_label_tools_forward_parameters(fake_backend):
+    fake_backend.ok("/create_label", {"symbol": {}, "namespace_created": False})
+    fake_backend.ok("/delete_label", {"address": "00401000", "name": "x", "namespace": "Global"})
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    call(mcp, "create_label", address="0x401000", name="x")
+    call(mcp, "create_label", address="0x401000", name="y", namespace="A::B")
+    call(mcp, "delete_label", address="0x401000", name="x")
+    assert fake_backend.requests == [
+        ("POST", "/create_label", {"address": "0x401000", "name": "x"}),
+        ("POST", "/create_label", {"address": "0x401000", "name": "y", "namespace": "A::B"}),
+        ("POST", "/delete_label", {"address": "0x401000", "name": "x"}),
+    ]
+
+
+def test_create_label_conflict_is_a_tool_error(fake_backend):
+    fake_backend.fail("/create_label", 409, "NAME_CONFLICT", "A label named 'x' already exists")
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    with pytest.raises(ToolError, match="NAME_CONFLICT"):
+        asyncio.run(mcp.call_tool("create_label", {"address": "0x1", "name": "x"}))
+
+
+def test_set_function_attributes_sends_tags_as_json_and_skips_unset(fake_backend):
+    fake_backend.ok("/set_function_attributes", {"changes": []})
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    call(mcp, "set_function_attributes", address="0x401000", no_return=True,
+         calling_convention="__stdcall", tags_add=["crypto", "hot"], tags_remove=["old"])
+    method, path, params = fake_backend.requests[-1]
+    assert (method, path) == ("POST", "/set_function_attributes")
+    assert params["no_return"] == "True" and params["calling_convention"] == "__stdcall"
+    assert json.loads(params["tags_add"]) == ["crypto", "hot"]
+    assert json.loads(params["tags_remove"]) == ["old"]
+    assert "inline" not in params
+    call(mcp, "set_function_attributes", address="0x401000", inline=False)
+    assert fake_backend.requests[-1][2] == {"address": "0x401000", "inline": "False"}
+
+
+def test_reference_tools_forward_parameters(fake_backend):
+    fake_backend.ok("/add_reference", {"reference": {}, "created": True})
+    fake_backend.ok("/remove_reference", {"from": "1"})
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    call(mcp, "add_reference", from_address="0x401000", to_address="0x402000", ref_type="DATA")
+    call(mcp, "add_reference", from_address="0x401000", to_address="0x402000",
+         ref_type="READ", operand_index=1)
+    call(mcp, "remove_reference", from_address="0x401000", to_address="0x402000", operand_index=-1)
+    assert fake_backend.requests == [
+        ("POST", "/add_reference", {"from_address": "0x401000", "to_address": "0x402000",
+                                    "ref_type": "DATA", "operand_index": "0"}),
+        ("POST", "/add_reference", {"from_address": "0x401000", "to_address": "0x402000",
+                                    "ref_type": "READ", "operand_index": "1"}),
+        ("POST", "/remove_reference", {"from_address": "0x401000", "to_address": "0x402000",
+                                       "operand_index": "-1"}),
+    ]
+
+
+def test_get_call_graph_forwards_parameters_and_is_read_only(fake_backend):
+    graph = {"nodes": [], "edges": [], "truncated": False}
+    fake_backend.ok("/call_graph", graph)
+    mcp = create_server(GhidraBackend(fake_backend.url), read_only=True)
+    assert call(mcp, "get_call_graph", address="0x401000") == graph
+    call(mcp, "get_call_graph", address="0x401000", direction="callers", depth=5, max_nodes=20)
+    assert fake_backend.requests == [
+        ("GET", "/call_graph", {"address": "0x401000", "direction": "callees", "depth": "2",
+                                "max_nodes": "200"}),
+        ("GET", "/call_graph", {"address": "0x401000", "direction": "callers", "depth": "5",
+                                "max_nodes": "20"}),
+    ]
+    with pytest.raises(ToolError):
+        asyncio.run(mcp.call_tool("get_call_graph", {"address": "0x1", "direction": "both"}))
+    assert len(fake_backend.requests) == 2
+
+
+def test_call_graph_depth_error_comes_from_the_backend(fake_backend):
+    fake_backend.fail("/call_graph", 400, "INVALID_PARAMETER", "depth must be between 1 and 10")
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    with pytest.raises(ToolError, match="depth must be"):
+        asyncio.run(mcp.call_tool("get_call_graph", {"address": "0x1", "depth": 99}))
+
+
+def test_variable_and_jump_table_tools_forward_address(fake_backend):
+    fake_backend.ok("/function_variables", {"variables": []})
+    fake_backend.ok("/jump_tables", {"tables": []})
+    mcp = create_server(GhidraBackend(fake_backend.url), read_only=True)
+    assert call(mcp, "get_function_variables", address="0x401000") == {"variables": []}
+    assert call(mcp, "list_jump_tables", address="0x401000") == {"tables": []}
+    assert fake_backend.requests == [
+        ("GET", "/function_variables", {"address": "0x401000"}),
+        ("GET", "/jump_tables", {"address": "0x401000"}),
+    ]
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("disassemble_at", {"address": "0x1"}),
+    ("set_register_value", {"register": "TMode", "start": "0x0", "end": "0x1", "value": "1"}),
+    ("set_comment", {"address": "0x1", "type": "pre", "text": "x"}),
+    ("create_label", {"address": "0x1", "name": "x"}),
+    ("delete_label", {"address": "0x1", "name": "x"}),
+    ("set_function_attributes", {"address": "0x1", "no_return": True}),
+    ("add_reference", {"from_address": "0x1", "to_address": "0x2", "ref_type": "DATA"}),
+    ("remove_reference", {"from_address": "0x1", "to_address": "0x2"}),
+])
+def test_new_write_tools_are_refused_in_read_only_mode(fake_backend, tool, args):
+    mcp = create_server(GhidraBackend(fake_backend.url), read_only=True)
+    with pytest.raises(ToolError, match="Unknown tool"):
+        asyncio.run(mcp.call_tool(tool, args))
+    assert fake_backend.requests == []

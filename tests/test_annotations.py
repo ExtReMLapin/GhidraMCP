@@ -111,3 +111,49 @@ def test_large_output_tools_raise_the_client_result_size_limit(writable):
 def test_titles_are_readable(writable):
     assert writable["get_program_info"].title == "Get program info"
     assert writable["open_binary"].title == "Open binary"
+
+
+RE_READ_TOOLS = ("get_comments", "list_symbols", "get_call_graph", "get_function_variables",
+                 "list_jump_tables")
+# (destructive, idempotent) of the reverse-engineering write tools.
+RE_WRITE_HINTS = {
+    "disassemble_at": (False, True),
+    "set_register_value": (True, True),
+    "set_comment": (True, True),
+    "create_label": (False, False),
+    "delete_label": (True, False),
+    "set_function_attributes": (True, True),
+    "add_reference": (False, True),
+    "remove_reference": (True, False),
+}
+
+
+def test_reverse_engineering_read_tools_are_read_only_and_survive_read_only_mode(writable, readonly):
+    for name in RE_READ_TOOLS:
+        assert name in readonly, name
+        assert writable[name].annotations.readOnlyHint is True, name
+        assert writable[name].title, name
+
+
+def test_reverse_engineering_write_tools_hints_and_removal_by_read_only(writable, readonly):
+    for name, (destructive, idempotent) in RE_WRITE_HINTS.items():
+        assert name not in readonly, name
+        ann = writable[name].annotations
+        assert ann.readOnlyHint is False, name
+        assert (ann.destructiveHint, ann.idempotentHint) == (destructive, idempotent), name
+
+
+def test_reverse_engineering_tool_titles(writable):
+    assert writable["disassemble_at"].title == "Disassemble at"
+    assert writable["get_call_graph"].title == "Get call graph"
+    assert writable["list_jump_tables"].title == "List jump tables"
+
+
+def test_every_new_tool_documents_itself(writable):
+    for name in (*RE_READ_TOOLS, *RE_WRITE_HINTS):
+        assert len(writable[name].description) > 80, name
+
+
+def test_big_new_outputs_raise_the_client_result_size_limit(writable):
+    for name in ("get_call_graph", "list_symbols"):
+        assert writable[name].meta["anthropic/maxResultSizeChars"] == MAX_RESULT_SIZE_CHARS
