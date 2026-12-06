@@ -123,7 +123,12 @@ jobs:
         merge-multiple: true
 
     - name: Checksums
-      run: cd release && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      run: |
+        # the Python artifact keeps its dist/ folder: put every file at the top level
+        mkdir files
+        find release -type f -exec mv {} files/ \;
+        rm -rf release && mv files release
+        cd release && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
 
     - name: Publish GitHub release
       env:
