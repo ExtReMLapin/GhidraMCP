@@ -322,6 +322,49 @@ class BytesRead(Shape):
     gaps: list[MemoryGap]
 
 
+class EmulatedStack(Shape):
+    start: str
+    end: str
+    initial_sp: str
+
+
+class EmulatedMemory(Shape):
+    address: str
+    length: int
+    bytes: str | None = None
+    ascii: str | None = None
+    error: str | None = Field(default=None, description="Why the range could not be read, else null.")
+
+
+class SkippedCall(Shape):
+    address: str
+    function: str | None = None
+
+
+class Emulation(Shape):
+    """Result of `emulate_function`: why it stopped and the state it ended in."""
+
+    stop_reason: str
+    stop_address: str | None = None
+    detail: str | None = None
+    external_function: str | None = None
+    steps: int
+    final_pc: str | None = None
+    returned: bool
+    elapsed_ms: int
+    entry: str
+    mode: str | None = Field(default=None, description='"thumb" or "arm" on ARM, else null.')
+    stack: EmulatedStack
+    return_address: str
+    registers: dict[str, str]
+    memory: list[EmulatedMemory]
+    skipped_call_count: int | None = None
+    skipped_calls: list[SkippedCall] | None = None
+    trace: list[str] | None = None
+    trace_truncated: bool | None = None
+    notes: list[str]
+
+
 class ByteMatch(Shape):
     address: str
     bytes: str
@@ -549,6 +592,7 @@ OUTPUT_SHAPES: dict[str, Any] = {
     "get_bytes": BytesRead,
     "search_bytes": ByteMatches,
     "write_bytes": BytesWritten,
+    "emulate_function": Emulation,
     # data types
     "get_data_type": DataTypeInfo,
     "define_c_types": DataTypesDefined,
