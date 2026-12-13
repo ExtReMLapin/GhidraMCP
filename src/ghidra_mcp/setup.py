@@ -53,6 +53,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence, TextIO
 
 from ghidra_mcp import __version__
+from ghidra_mcp.paths import dotted_element, dotted_message
 from ghidra_mcp.setup_net import Net, NetError, UrllibNet
 
 GHIDRA_REPO = "NationalSecurityAgency/ghidra"
@@ -761,11 +762,22 @@ def make_plan(ctx: Context, inv: Inventory, remote: Remote, opts: PlanOptions) -
     if not plan.blocked:
         root = opts.projects_root
         if root is None and existing.get("projects_root"):
-            root = Path(existing["projects_root"])
+            kept = Path(existing["projects_root"]).expanduser()
+            if dotted_element(kept) is None:
+                root = kept
+            else:
+                # written by an older version: open_binary could never work with it
+                plan.notes.append(
+                    f"The projects_root of the current configuration ({kept}) is replaced: "
+                    f"Ghidra does not allow a folder starting with a dot ({dotted_element(kept)}) "
+                    f"in a project path.")
         if root is None:
             shared = ctx.home / "ghidra" / "projects"
-            root = shared if shared.is_dir() else ctx.data_dir / "projects"
+            # not under ~/.ghidra-mcp: the leading dot would make Ghidra refuse every project
+            root = shared if shared.is_dir() else ctx.home / "ghidra-mcp" / "projects"
         root = root.expanduser()
+        if dotted_element(root) is not None:
+            plan.problems.append(dotted_message(root))
         plan.projects_root = root
         if not root.is_dir():
             plan.steps.append(Step("projects", "Create the projects directory", root))
@@ -1220,6 +1232,8 @@ def build_report(
             _plan_lines(plan))
     elif not plan.blocked:
         add("ok", "plan", "Would do", "nothing: everything needed is already in place")
+    for note in plan.notes:
+        add("warn", "note", "Note", note)
     for problem in plan.problems:
         add("fail", "problem", "Blocked", problem)
     return items
@@ -1293,6 +1307,8 @@ def cmd_install(ctx: Context, args: argparse.Namespace) -> int:
         for problem in plan.problems:
             ctx.say(f"  [xx] {problem}")
         return EXIT_BLOCKED
+    for note in plan.notes:
+        ctx.say(f"Note: {note}")
     if not plan.steps:
         ctx.say("Nothing to do: everything needed is already in place.")
         return EXIT_OK
@@ -1357,7 +1373,7 @@ def build_setup_parser() -> argparse.ArgumentParser:
                         help="never plan a Ghidra download; use an installed Ghidra or fail")
     common.add_argument("--projects-root", type=Path,
                         help="where open_binary keeps projects (default: ~/ghidra/projects if it "
-                        "exists, else ~/.ghidra-mcp/projects)")
+                        "exists, else ~/ghidra-mcp/projects; no folder of the path may start with a dot)")
     check = sub.add_parser("check", parents=[common],
                            help="read-only checklist and the plan `install` would run")
     check.add_argument("--json", action="store_true", help="machine-readable output")

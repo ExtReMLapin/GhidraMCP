@@ -16,6 +16,7 @@ from ghidra_mcp.backend import (
     DeferredBackend,
     GhidraBackend,
 )
+from ghidra_mcp.paths import dotted_element, dotted_message
 from ghidra_mcp.server import create_server
 from ghidra_mcp.setup import ConfigError, load_cli_config
 
@@ -251,6 +252,11 @@ def run_headless(args: argparse.Namespace) -> None:
     session = HeadlessSession(options, backend)
     if args.projects_root is not None:
         session.projects_root = args.projects_root.expanduser().resolve()
+        if dotted_element(session.projects_root) is not None:
+            logger.error("%s (fix it in %s or with --projects-root)",
+                         dotted_message(session.projects_root, "the projects folder"),
+                         "~/.ghidra-mcp/config.json")
+            sys.exit(1)
         session.projects_root.mkdir(parents=True, exist_ok=True)
     session.open_roots = [root.expanduser().resolve() for root in args.open_root]
     for root in session.open_roots:
