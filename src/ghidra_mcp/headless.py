@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ghidra_mcp.backend import DeferredBackend
+from ghidra_mcp.paths import dotted_element, dotted_message
 
 logger = logging.getLogger("ghidra_mcp.headless")
 
@@ -483,9 +484,13 @@ class HeadlessSession:
             project_dir = self._temp_dir
         self._project_dir = project_dir
         name = opts.project_name or f"{opts.binary.stem}_ghidra_mcp"
+        if dotted_element(project_dir) is not None:
+            raise HeadlessError(dotted_message(project_dir, "The projects folder"))
         try:
             return pyghidra.open_project(str(project_dir), name, create=True)
         except Exception as e:
+            if "starting with '.'" in str(e):
+                raise HeadlessError(dotted_message(project_dir, "The projects folder")) from e
             if "lock" in str(e).lower() or "LockException" in type(e).__name__:
                 raise HeadlessError(
                     f"Project '{name}' in {project_dir} is locked; close it in the Ghidra GUI "

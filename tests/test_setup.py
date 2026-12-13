@@ -568,13 +568,13 @@ def test_full_install_writes_expected_tree_and_config(world):
         "ghidra_install_dir": str(ghidra),
         "java_home": str(jdk),
         "extension_jar": str(jar),
-        "projects_root": str(world.data / "projects"),
+        "projects_root": str(world.home / "ghidra-mcp" / "projects"),
         "open_roots": [],
         "installed_at": "2026-01-02T03:04:05+00:00",
         "versions": {"ghidra": "12.2", "java": "25.0.1", "extension_release": "v2.1.0",
                      "ghidra_mcp": gsetup.__version__},
     }
-    assert (world.data / "projects").is_dir()
+    assert (world.home / "ghidra-mcp" / "projects").is_dir()
     # Idempotent: a second run has nothing to do and `check` says ready.
     downloads = list(world.net.downloads)
     assert world.run("install", "--yes") == gsetup.EXIT_OK
@@ -620,9 +620,9 @@ def test_install_does_not_touch_anything_outside_announced_destinations(world):
     make_ghidra(world.home, "12.1.4")
     make_jdk(world.home / "jdks" / "j21", "21.0.5")
     (world.home / "other.txt").write_text("keep")
-    before = {k: v for k, v in world.snapshot().items() if not k.startswith(".ghidra-mcp")}
+    before = {k: v for k, v in world.snapshot().items() if not k.startswith((".ghidra-mcp", "ghidra-mcp"))}
     assert world.run("install", "--yes") == gsetup.EXIT_OK
-    after = {k: v for k, v in world.snapshot().items() if not k.startswith(".ghidra-mcp")}
+    after = {k: v for k, v in world.snapshot().items() if not k.startswith((".ghidra-mcp", "ghidra-mcp"))}
     assert after == before
 
 
